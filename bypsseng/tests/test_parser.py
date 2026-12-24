@@ -1,7 +1,7 @@
 import pytest
 import base64
 import json
-from core.utils import parse_config_link
+from bypsseng.core.utils import parse_config_link
 
 
 def test_parse_vless_valid():

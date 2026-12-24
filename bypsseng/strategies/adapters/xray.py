@@ -1,14 +1,12 @@
+import logging
 import os
-from strategies.base import Strategy
-from core.utils import (
+
+from bypsseng.core.logger import log
+from bypsseng.core.utils import (
     atomic_write_json,
     get_dynamic_tls_settings,
-    random_spider_x,
-    get_less_popular_sni,
 )
-from core.logger import log
-from diagnosis.health import scan_clean_cdn_ips
-import logging
+from bypsseng.strategies.base import Strategy
 
 logger = logging.getLogger("NetAnalyzer")
 
@@ -60,8 +58,19 @@ class XrayStrategy(Strategy):
                 },
             ],
         }
+        # Only use optional geographic datasets verified alongside the core.
+        if not self.binary_paths.get("geosite"):
+            routing_rules["rules"][-2]["domain"].remove("geosite:category-ir")
+        if not self.binary_paths.get("geoip"):
+            routing_rules["rules"][-1]["ip"] = [
+                "10.0.0.0/8",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+                "127.0.0.0/8",
+                "::1/128",
+                "fc00::/7",
+            ]
         dynamic_tls = get_dynamic_tls_settings(self.dpi_state)
-        mux_settings = {"enabled": False, "concurrency": -1}
 
         common_inbounds = [
             {
@@ -101,108 +110,93 @@ class XrayStrategy(Strategy):
             return ob
 
         def make_vless_reality_outbound(c, tag="proxy"):
-            sni = c.get("vless_sni") or get_less_popular_sni()
-            flow = c.get("vless_flow") or "xtls-rprx-vision"
+            sni = c.get("vless_sni") or c["vless_server_ip"]
+            flow = c.get("vless_flow") or ""
             return apply_fragmentation(
                 {
                     "tag": tag,
                     "protocol": "vless",
                     "settings": {
-                        "vnext": [
-                            {
-                                "address": c["vless_server_ip"],
-                                "port": c["vless_port"],
-                                "users": [
-                                    {
-                                        "id": c["vless_uuid"],
-                                        "encryption": "none",
-                                        "flow": flow,
-                                    }
-                                ],
-                            }
-                        ]
+                        "address": c["vless_server_ip"],
+                        "port": c["vless_port"],
+                        "id": c["vless_uuid"],
+                        "encryption": c.get("vless_encryption", "none"),
+                        "flow": flow,
                     },
                     "streamSettings": {
                         "network": "tcp",
                         "security": "reality",
                         "realitySettings": {
                             "serverName": sni,
-                            "fingerprint": dynamic_tls["fingerprint"],
-                            "publicKey": c["vless_public_key"],
+                            "fingerprint": c.get("vless_fp")
+                            or dynamic_tls["fingerprint"],
+                            "password": c["vless_public_key"],
                             "shortId": c["vless_short_id"],
-                            "spiderX": random_spider_x(),
+                            "spiderX": c.get("vless_spider", "/"),
                         },
                     },
                 }
             )
 
-        def make_vless_ws_outbound(c, tag="proxy"):
-            host = c.get("vless_host") or c.get("vless_sni", "")
+        def make_vless_outbound(c, tag):
+            network = c["vless_type"]
+            security = c["vless_security"]
+            if security == "reality":
+                if network not in ("tcp", "raw"):
+                    return None
+                return make_vless_reality_outbound(c, tag)
+            if security != "tls":
+                return None
+            host = c.get("vless_host") or c.get("vless_sni") or c["vless_server_ip"]
+            stream = {"network": network, "security": security}
+            if network == "ws":
+                stream["wsSettings"] = {
+                    "path": c["vless_path"],
+                    "host": host,
+                }
+            elif network == "grpc":
+                stream["grpcSettings"] = {"serviceName": c["vless_service_name"]}
+            elif network in ("httpupgrade", "xhttp"):
+                settings = {"host": host, "path": c["vless_path"]}
+                if network == "xhttp":
+                    settings["mode"] = c.get("vless_mode", "auto")
+                stream[network + "Settings"] = settings
+            elif network not in ("tcp", "raw"):
+                return None
+            user = {
+                "id": c["vless_uuid"],
+                "encryption": c.get("vless_encryption", "none"),
+            }
+            if c.get("vless_flow"):
+                user["flow"] = c["vless_flow"]
             ob = {
                 "tag": tag,
                 "protocol": "vless",
-                "mux": mux_settings,
                 "settings": {
-                    "vnext": [
-                        {
-                            "address": c["vless_server_ip"],
-                            "port": c["vless_port"],
-                            "users": [{"id": c["vless_uuid"], "encryption": "none"}],
-                        }
-                    ]
+                    "address": c["vless_server_ip"],
+                    "port": c["vless_port"],
+                    **user,
                 },
-                "streamSettings": {
-                    "network": "ws",
-                    "security": c.get("vless_security", "none"),
-                    "wsSettings": {"path": c["vless_path"], "headers": {"Host": host}},
-                },
+                "streamSettings": stream,
             }
-            return (
-                apply_fragmentation(ob)
-                if c.get("vless_security") == "tls"
-                else apply_tcp_nodelay(ob)
-            )
-
-        def make_vless_grpc_outbound(c, tag="proxy"):
-            ob = {
-                "tag": tag,
-                "protocol": "vless",
-                "mux": mux_settings,
-                "settings": {
-                    "vnext": [
-                        {
-                            "address": c["vless_server_ip"],
-                            "port": c["vless_port"],
-                            "users": [{"id": c["vless_uuid"], "encryption": "none"}],
-                        }
-                    ]
-                },
-                "streamSettings": {
-                    "network": "grpc",
-                    "security": c.get("vless_security", "none"),
-                    "grpcSettings": {"serviceName": c.get("vless_service_name", "")},
-                },
+            tls = {
+                "serverName": c.get("vless_sni") or host,
+                "fingerprint": c.get("vless_fp") or dynamic_tls["fingerprint"],
             }
-            return (
-                apply_fragmentation(ob)
-                if c.get("vless_security") == "tls"
-                else apply_tcp_nodelay(ob)
-            )
+            if c.get("vless_alpn"):
+                tls["alpn"] = c["vless_alpn"]
+            stream["tlsSettings"] = tls
+            return apply_fragmentation(ob)
 
         def make_trojan_outbound(c, tag="proxy"):
             return apply_fragmentation(
                 {
                     "tag": tag,
                     "protocol": "trojan",
-                    "mux": mux_settings,
                     "settings": {
-                        "servers": [
-                            {
-                                "address": c["trojan_server_ip"],
-                                "port": c["trojan_port"],
-                                "password": c["trojan_password"],
-                            }
-                        ]
+                        "address": c["trojan_server_ip"],
+                        "port": c["trojan_port"],
+                        "password": c["trojan_password"],
                     },
                     "streamSettings": {
                         "network": "tcp",
@@ -222,20 +216,16 @@ class XrayStrategy(Strategy):
                     "tag": tag,
                     "protocol": "shadowtls",
                     "settings": {
-                        "servers": [
-                            {
-                                "address": c["shadowtls_server_ip"],
-                                "port": c["shadowtls_port"],
-                                "password": c["shadowtls_password"],
-                            }
-                        ]
+                        "address": c["shadowtls_server_ip"],
+                        "port": c["shadowtls_port"],
+                        "password": c["shadowtls_password"],
                     },
                     "streamSettings": {
                         "network": "tcp",
                         "security": "tls",
                         "tlsSettings": {
                             "serverName": c.get("shadowtls_sni", "")
-                            or get_less_popular_sni(),
+                            or c["shadowtls_server_ip"],
                             "fingerprint": dynamic_tls["fingerprint"],
                             "minVersion": "1.2",
                         },
@@ -247,28 +237,20 @@ class XrayStrategy(Strategy):
             ob = {
                 "tag": tag,
                 "protocol": "vmess",
-                "mux": mux_settings,
                 "settings": {
-                    "vnext": [
-                        {
-                            "address": c["vmess_server_ip"],
-                            "port": c["vmess_port"],
-                            "users": [
-                                {
-                                    "id": c["vmess_uuid"],
-                                    "security": c["vmess_security"],
-                                    "alterId": c.get("vmess_alter_id", 0),
-                                }
-                            ],
-                        }
-                    ]
+                    "address": c["vmess_server_ip"],
+                    "port": c["vmess_port"],
+                    "id": c["vmess_uuid"],
+                    "security": c["vmess_security"],
                 },
             }
             stream = {"network": c["vmess_type"]}
             if c["vmess_type"] == "ws":
                 stream["wsSettings"] = {
-                    "path": c["vmess_path"],
-                    "headers": {"Host": c["vmess_host"] or c["vmess_sni"]},
+                    "path": c["vmess_path"]
+                    if c["vmess_path"].startswith("/")
+                    else "/" + c["vmess_path"],
+                    "host": c["vmess_host"] or c["vmess_sni"] or c["vmess_server_ip"],
                 }
             elif c["vmess_type"] == "grpc":
                 stream["grpcSettings"] = {
@@ -282,7 +264,9 @@ class XrayStrategy(Strategy):
             if c["vmess_tls"] == "tls":
                 stream["security"] = "tls"
                 stream["tlsSettings"] = {
-                    "serverName": c["vmess_sni"],
+                    "serverName": c["vmess_sni"]
+                    or c["vmess_host"]
+                    or c["vmess_server_ip"],
                     "fingerprint": dynamic_tls["fingerprint"],
                     "minVersion": "1.2",
                 }
@@ -299,55 +283,25 @@ class XrayStrategy(Strategy):
                     "tag": tag,
                     "protocol": "shadowsocks",
                     "settings": {
-                        "servers": [
-                            {
-                                "address": c["ss_server_ip"],
-                                "port": c["ss_port"],
-                                "method": c["ss_method"],
-                                "password": c["ss_password"],
-                            }
-                        ]
+                        "address": c["ss_server_ip"],
+                        "port": c["ss_port"],
+                        "method": c["ss_method"],
+                        "password": c["ss_password"],
                     },
                 }
             )
 
         def make_outbound_for(c, tag="proxy"):
+            ob = build_outbound(c, tag)
+            if ob and c.get("_profile") == "native":
+                opts = ob.get("streamSettings", {}).get("sockopt", {})
+                if opts.get("dialerProxy") == "fragment-out":
+                    opts.pop("dialerProxy")
+            return ob
+
+        def build_outbound(c, tag="proxy"):
             if c["protocol"] == "vless":
-                if c.get("vless_security") == "reality":
-                    return make_vless_reality_outbound(c, tag)
-                elif c.get("vless_type") == "ws":
-                    return make_vless_ws_outbound(c, tag)
-                elif c.get("vless_type") == "grpc":
-                    return make_vless_grpc_outbound(c, tag)
-                elif c.get("vless_type") == "tcp":
-                    ob = {
-                        "tag": tag,
-                        "protocol": "vless",
-                        "mux": mux_settings,
-                        "settings": {
-                            "vnext": [
-                                {
-                                    "address": c["vless_server_ip"],
-                                    "port": c["vless_port"],
-                                    "users": [
-                                        {"id": c["vless_uuid"], "encryption": "none"}
-                                    ],
-                                }
-                            ]
-                        },
-                        "streamSettings": {"network": "tcp"},
-                    }
-                    if c.get("vless_security") == "tls":
-                        ob["streamSettings"]["security"] = "tls"
-                        ob["streamSettings"]["tlsSettings"] = {
-                            "serverName": c.get("vless_sni", ""),
-                            "fingerprint": dynamic_tls["fingerprint"],
-                            "minVersion": "1.2",
-                        }
-                        return apply_fragmentation(ob)
-                    else:
-                        ob["streamSettings"]["security"] = "none"
-                        return apply_tcp_nodelay(ob)
+                return make_vless_outbound(c, tag)
             elif c["protocol"] == "trojan":
                 return make_trojan_outbound(c, tag)
             elif c["protocol"] == "shadowtls":
@@ -362,35 +316,31 @@ class XrayStrategy(Strategy):
             reality_config = creds.get("reality_config")
             if not warp_data or not reality_config:
                 return None, None
-            flow = reality_config.get("vless_flow") or "xtls-rprx-vision"
-            sni_val = reality_config.get("vless_sni") or get_less_popular_sni()
+            flow = reality_config.get("vless_flow") or ""
+            sni_val = (
+                reality_config.get("vless_sni") or reality_config["vless_server_ip"]
+            )
             reality_outbound = apply_fragmentation(
                 {
                     "tag": "reality_tunnel",
                     "protocol": "vless",
                     "settings": {
-                        "vnext": [
-                            {
-                                "address": reality_config["vless_server_ip"],
-                                "port": reality_config["vless_port"],
-                                "users": [
-                                    {
-                                        "id": reality_config["vless_uuid"],
-                                        "encryption": "none",
-                                        "flow": flow,
-                                    }
-                                ],
-                            }
-                        ]
+                        "address": reality_config["vless_server_ip"],
+                        "port": reality_config["vless_port"],
+                        "id": reality_config["vless_uuid"],
+                        "encryption": reality_config.get("vless_encryption", "none"),
+                        "flow": flow,
                     },
                     "streamSettings": {
                         "network": "tcp",
                         "security": "reality",
                         "realitySettings": {
                             "serverName": sni_val,
-                            "publicKey": reality_config["vless_public_key"],
+                            "fingerprint": reality_config.get("vless_fp")
+                            or dynamic_tls["fingerprint"],
+                            "password": reality_config["vless_public_key"],
                             "shortId": reality_config["vless_short_id"],
-                            "spiderX": random_spider_x(),
+                            "spiderX": reality_config.get("vless_spider", "/"),
                         },
                     },
                 }
@@ -423,8 +373,14 @@ class XrayStrategy(Strategy):
                 "outbounds": [
                     warp_outbound,
                     reality_outbound,
+                    {
+                        "tag": "fragment-out",
+                        "protocol": "freedom",
+                        "settings": {"fragment": dynamic_tls["fragment"]},
+                    },
                     {"tag": "dns-out", "protocol": "dns"},
                     {"tag": "direct", "protocol": "freedom"},
+                    {"tag": "block", "protocol": "blackhole"},
                 ],
                 "routing": routing_rules,
             }
@@ -470,6 +426,7 @@ class XrayStrategy(Strategy):
                     },
                     {"tag": "dns-out", "protocol": "dns"},
                     {"tag": "direct", "protocol": "freedom"},
+                    {"tag": "block", "protocol": "blackhole"},
                 ],
                 "routing": routing_rules,
             }
@@ -490,18 +447,7 @@ class XrayStrategy(Strategy):
             worker_host = worker_data["host"]
             worker_id = worker_data["id"]
             worker_path = worker_data.get("path", "/ws")
-            cf_ip = None
-            cdn_provider = worker_data.get("cdn", "cloudflare")
-            clean_ips = await scan_clean_cdn_ips(
-                cdn_provider=cdn_provider,
-                worker_host=worker_host,
-                worker_path=worker_path,
-                count=3,
-            )
-            if clean_ips:
-                cf_ip = clean_ips[0]
-            if not cf_ip:
-                return None, None
+            cf_ip = worker_data.get("address") or worker_host
             config = {
                 "log": {"loglevel": "warning"},
                 "dns": common_dns,
@@ -510,15 +456,11 @@ class XrayStrategy(Strategy):
                     {
                         "tag": "proxy",
                         "protocol": "vless",
-                        "mux": mux_settings,
                         "settings": {
-                            "vnext": [
-                                {
-                                    "address": cf_ip,
-                                    "port": 443,
-                                    "users": [{"id": worker_id, "encryption": "none"}],
-                                }
-                            ]
+                            "address": cf_ip,
+                            "port": int(worker_data.get("port", 443)),
+                            "id": worker_id,
+                            "encryption": "none",
                         },
                         "streamSettings": {
                             "network": "ws",
@@ -530,14 +472,15 @@ class XrayStrategy(Strategy):
                             },
                             "wsSettings": {
                                 "path": worker_path,
-                                "headers": {"Host": worker_host},
+                                "host": worker_host,
                             },
                         },
                     }
                 ],
                 "routing": routing_rules,
             }
-            config["outbounds"][0] = apply_fragmentation(config["outbounds"][0])
+            if creds.get("_profile") != "native":
+                config["outbounds"][0] = apply_fragmentation(config["outbounds"][0])
             config["outbounds"].append(
                 {
                     "tag": "fragment-out",
@@ -545,6 +488,13 @@ class XrayStrategy(Strategy):
                     "settings": {"fragment": dynamic_tls["fragment"]},
                     "streamSettings": {"sockopt": {"tcpNoDelay": True}},
                 }
+            )
+            config["outbounds"].extend(
+                [
+                    {"tag": "dns-out", "protocol": "dns"},
+                    {"tag": "direct", "protocol": "freedom"},
+                    {"tag": "block", "protocol": "blackhole"},
+                ]
             )
             atomic_write_json(
                 os.path.join(self.data_dir, "auto_bypass_config_cf.json"), config
@@ -561,103 +511,27 @@ class XrayStrategy(Strategy):
             "routing": routing_rules,
         }
 
-        if self.dpi_state in ["dpi_aggressive", "dpi_rst", "drop"] and self.all_configs:
-            shadowtls_cfg = next(
-                (c for c in self.all_configs if c["protocol"] == "shadowtls"), None
-            )
-            if shadowtls_cfg and creds["protocol"] not in ("shadowtls",):
-                outer_ob = make_shadowtls_outbound(
-                    shadowtls_cfg, "outer_shadowtls_layer"
-                )
-                if outer_ob:
-                    config["outbounds"].append(outer_ob)
-                    inner_ob = make_outbound_for(creds, "proxy")
-                    if inner_ob:
-                        if "streamSettings" not in inner_ob:
-                            inner_ob["streamSettings"] = {}
-                        if "sockopt" not in inner_ob["streamSettings"]:
-                            inner_ob["streamSettings"]["sockopt"] = {}
-                        inner_ob["streamSettings"]["sockopt"][
-                            "dialerProxy"
-                        ] = "outer_shadowtls_layer"
-                        config["outbounds"].append(inner_ob)
-                        config["outbounds"].append(
-                            {
-                                "tag": "fragment-out",
-                                "protocol": "freedom",
-                                "settings": {"fragment": dynamic_tls["fragment"]},
-                                "streamSettings": {"sockopt": {"tcpNoDelay": True}},
-                            }
-                        )
-                        config["outbounds"].extend(
-                            [
-                                {"tag": "dns-out", "protocol": "dns"},
-                                {"tag": "direct", "protocol": "freedom"},
-                                {"tag": "block", "protocol": "blackhole"},
-                            ]
-                        )
-                        atomic_write_json(
-                            os.path.join(self.data_dir, "auto_bypass_config_xray.json"),
-                            config,
-                        )
-                        self._config_file = "auto_bypass_config_xray.json"
-                        return self._config_file, "xray"
-
-            reality_cfg = next(
-                (
-                    c
-                    for c in self.all_configs
-                    if c["protocol"] == "vless" and c.get("vless_security") == "reality"
-                ),
-                None,
-            )
-            if reality_cfg and creds["protocol"] not in ("vless", "reality"):
-                outer_ob = make_vless_reality_outbound(
-                    reality_cfg, "outer_reality_layer"
-                )
-                if outer_ob:
-                    config["outbounds"].append(outer_ob)
-                    inner_ob = make_outbound_for(creds, "proxy")
-                    if inner_ob:
-                        if "streamSettings" not in inner_ob:
-                            inner_ob["streamSettings"] = {}
-                        if "sockopt" not in inner_ob["streamSettings"]:
-                            inner_ob["streamSettings"]["sockopt"] = {}
-                        inner_ob["streamSettings"]["sockopt"][
-                            "dialerProxy"
-                        ] = "outer_reality_layer"
-                        config["outbounds"].append(inner_ob)
-                        config["outbounds"].append(
-                            {
-                                "tag": "fragment-out",
-                                "protocol": "freedom",
-                                "settings": {"fragment": dynamic_tls["fragment"]},
-                                "streamSettings": {"sockopt": {"tcpNoDelay": True}},
-                            }
-                        )
-                        config["outbounds"].extend(
-                            [
-                                {"tag": "dns-out", "protocol": "dns"},
-                                {"tag": "direct", "protocol": "freedom"},
-                                {"tag": "block", "protocol": "blackhole"},
-                            ]
-                        )
-                        atomic_write_json(
-                            os.path.join(self.data_dir, "auto_bypass_config_xray.json"),
-                            config,
-                        )
-                        self._config_file = "auto_bypass_config_xray.json"
-                        return self._config_file, "xray"
-
-        if use_balancer:
+        if creds.get("_chain") and use_balancer:
+            # Only combine explicitly selected personal endpoints. The first
+            # outbound must remain the application-facing proxy.
+            inner = make_outbound_for(self.all_configs[0], "proxy")
+            outer = make_outbound_for(self.all_configs[1], "outer")
+            if not inner or not outer:
+                return None, None
+            inner.setdefault("streamSettings", {}).setdefault("sockopt", {})[
+                "dialerProxy"
+            ] = "outer"
+            config["outbounds"].extend([inner, outer])
+        elif use_balancer:
             balancer_tags = []
             for idx, c in enumerate(self.all_configs):
                 tag = f"proxy_{idx}"
                 ob = make_outbound_for(c, tag)
                 if ob:
-                    ob = apply_fragmentation(ob)
                     config["outbounds"].append(ob)
                     balancer_tags.append(tag)
+            if len(balancer_tags) != len(self.all_configs):
+                return None, None
             if balancer_tags:
                 config["routing"]["balancers"] = [
                     {
@@ -667,8 +541,7 @@ class XrayStrategy(Strategy):
                         "strategy": {"type": "leastPing"},
                     }
                 ]
-                config["routing"]["rules"].insert(
-                    0,
+                config["routing"]["rules"].append(
                     {"type": "field", "balancerTag": "balancer", "network": "tcp,udp"},
                 )
                 config["observatory"] = {
@@ -679,8 +552,9 @@ class XrayStrategy(Strategy):
                 }
             else:
                 ob = make_outbound_for(creds, "proxy")
-                if ob:
-                    config["outbounds"].append(ob)
+                if not ob:
+                    return None, None
+                config["outbounds"].append(ob)
         else:
             ob = make_outbound_for(creds, "proxy")
             if not ob:

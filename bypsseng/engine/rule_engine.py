@@ -1,13 +1,12 @@
-from bypsseng.domain.models import DiagnosisResult
-from bypsseng.domain.conditions import NetworkCondition
 import logging
-from typing import Callable, List, Dict, Any
+from typing import Any, Callable, Dict, List
+
+from bypsseng.domain.models import DiagnosisResult
 
 logger = logging.getLogger("NetAnalyzer")
 
 
 class RuleEngine:
-
     def __init__(self):
         self.rules: List[tuple] = []
 
@@ -25,17 +24,8 @@ class RuleEngine:
             except Exception as e:
                 logger.error(f"Error evaluating rule: {e}", exc_info=True)
 
-        if not diagnoses:
-
-            logger.warning(
-                "No rules matched the current network state. Returning INSUFFICIENT_DATA."
-            )
+        if not diagnoses and not context.get("layers"):
             return [
-                DiagnosisResult(
-                    condition=NetworkCondition.SPEED_FAILED.value,
-                    confidence=0.5,
-                    evidence=["no_matching_rules", "undetermined_state"],
-                    severity="low",
-                )
+                DiagnosisResult("insufficient_data", 0, ["no_observations"], "unknown")
             ]
         return diagnoses

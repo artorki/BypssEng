@@ -59,7 +59,7 @@
             <div id="engine-action-box" class="badge warn" style="margin-top: 10px;">در انتظار</div>
         </div>
         <div class="card">
-            <h3>امتیاز وضعیت شبکه</h3>
+            <h3>شدت اختلال شبکه</h3>
             <div class="value" id="severity-score">--</div>
             <div class="severity-bar"><div id="severity-fill" class="severity-fill" style="width: 0%"></div></div>
         </div>
@@ -101,44 +101,47 @@
         <div class="card">
             <h3>افزودن لینک ساب‌اسکریپشن شخصی</h3>
             <div class="input-group">
-                <input type="text" id="sub-url" placeholder="لینک ساب‌اسکریپشن خود را وارد کنید">
+                <input type="password" autocomplete="off" id="sub-url" placeholder="لینک ساب‌اسکریپشن خود را وارد کنید">
                 <button onclick="saveSub()">ذخیره و دریافت</button>
             </div>
             <div id="sub-status" class="status-text"></div>
         </div>
         <div class="card">
-            <h3>تست دستی کانفیگ (پینگ)</h3>
+            <h3>آزمایش اتصال بدون تغییر پروکسی سیستم</h3>
             <div class="input-group">
-                <input type="text" id="config-link" placeholder="لینک کانفیگ (vless, trojan, ...)">
-                <button onclick="testConfig()">تست پینگ</button>
+                <input type="password" autocomplete="off" id="config-link" placeholder="لینک کانفیگ (vless, trojan, ...)">
+                <button onclick="testConfig()">آزمایش اتصال</button>
             </div>
-            <div id="test-result" class="status-text"></div>
+            <small>برای کانفیگ‌های پشتیبانی‌شده، ترافیک HTTPS و سرعت بررسی می‌شود. مصرف هر آزمایش ممکن است چند مگابایت باشد.</small>
+            <div id="test-result" role="status" class="status-text"></div>
         </div>
     </div>
 
     <div class="card">
         <h3>لاگ‌های زنده سیستم و گزارش‌ها</h3>
-        <a href="/api/diagnostics/export" class="export-link" target="_blank">خروجی گزارش‌های ماشین‌خوان (Diagnostics Export)</a>
+        <a href="#" class="export-link">خروجی گزارش‌های ماشین‌خوان (Diagnostics Export)</a>
         <div id="logs" style="margin-top: 10px;"></div>
     </div>
 
     <script>
-        const urlParams = new URLSearchParams(window.location.search);
+        const urlParams = new URLSearchParams(window.location.hash.slice(1));
         const token = urlParams.get('token') || 'invalid';
         const ws = new WebSocket(`ws://${window.location.host}/ws?token=${token}`);
         
         let diagnosisTimeline = [];
         let currentDiagnosis = null;
 
-        // ── Config-fetch result tracking ─────────────────────────────────
-        // Set by saveSub(); the next "config_fetch_result" WebSocket event
-        // (fired by the engine right after the background fetch cycle
-        // finishes) then replaces the static "fetching..." message with the
-        // real outcome: usable-config count or error.
-        let pendingFetchResult = false;
-        let fetchResultTimeoutId = null;
-        const FETCH_RESULT_TIMEOUT_MS = 10 * 60 * 1000; // safety net: 10 minutes
-        
+        document.querySelector('.export-link').onclick = async event => {
+            event.preventDefault();
+            const response = await fetch('/api/diagnostics/export',{headers:{Authorization:'Bearer '+token}});
+            if (!response.ok) return;
+            const a = document.createElement('a');
+            a.href = URL.createObjectURL(await response.blob());
+            a.download = 'diagnostics.json';
+            a.click();
+            setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+        };
+
         const ConditionMapper = {
             'dns_ok': 'DNS سالم', 'dns_dropped': 'DNS قطع شده', 'dns_hijacked': 'DNS هیفجک شده',
             'dpi_none': 'بدون DPI', 'dpi_rst': 'حمله DPI RST', 'dpi_aggressive': 'DPI تهاجمی', 'dpi_unknown': 'DPI نامشخص',
@@ -157,7 +160,7 @@
             }
             else if (data.type === 'network_update') updateStatus(data.payload);
             else if (data.type === 'diagnosis_progress') updateDiagnosis(data.payload);
-            else if (data.type === 'config_fetch_result') handleFetchResult(data.payload);
+            else if (data.type === 'config_fetch_result') fetchConfigs();
         };
 
         async function fetchStatus() {
@@ -216,14 +219,21 @@
                         g.configs.forEach(c => {
                             const item = document.createElement('div');
                             item.className = 'config-item';
-                            const encodedLink = btoa(c.link);
-                            item.innerHTML = `
-                                <div>
-                                    <span class="badge ok" style="margin-left:10px;">${c.protocol}</span>
-                                    <span style="font-size: 13px;">${c.host}:${c.port}</span>
-                                </div>
-                                <button onclick="connectManual('${encodedLink}')">اتصال</button>
-                            `;
+                            const label = document.createElement("span");
+                            label.textContent = [c.protocol, c.host, c.port].join(" ");
+                            const button = document.createElement("button");
+                            button.textContent = "اتصال";
+                            button.onclick = () => connectManual(c.id);
+                            item.append(label);
+                            if (c.can_test) {
+                                const probe = document.createElement("button");
+                                probe.textContent = "آزمایش";
+                                probe.onclick = () => testConfig(c.id);
+                                item.append(probe);
+                            }
+                            button.disabled = c.offline;
+                            if (c.offline) button.textContent = "بدون رمزگذاری • غیرفعال";
+                            item.append(button);
                             listDiv.appendChild(item);
                         });
                     });
@@ -233,33 +243,68 @@
 
         function updateStatus(report) {
             const verdict = report.verdict || {};
-            const score = verdict.severity_score || 0;
-            
-            document.getElementById('severity-score').innerText = `${score}/100`;
+            const score = verdict.severity_score;
+            document.getElementById('severity-score').textContent = score == null ? '—' : score + '/100';
             const fill = document.getElementById('severity-fill');
-            fill.style.width = `${score}%`;
-            fill.style.background = score > 70 ? 'var(--green)' : score > 40 ? 'var(--yellow)' : 'var(--red)';
-
-            const verdictBox = document.getElementById('verdict-box');
-            const selectedMethod = verdict.selected_method || 'نامشخص';
-            const conf = verdict.confidence || 'low';
-            
-            if (selectedMethod.includes('unknown') || selectedMethod.includes('insufficient')) {
-                verdictBox.innerText = `هشدار: ${ConditionMapper[selectedMethod] || selectedMethod}`;
-                verdictBox.className = 'badge fail';
-            } else {
-                verdictBox.innerText = `${ConditionMapper[selectedMethod] || selectedMethod} (${conf})`;
-                verdictBox.className = `badge ${conf === 'high' ? 'ok' : conf === 'medium' ? 'warn' : 'fail'}`;
+            fill.style.width = (score ?? 0) + '%';
+            fill.style.background = score >= 75 ? 'var(--red)' : score >= 25 ? 'var(--yellow)' : 'var(--green)';
+            document.getElementById('engine-action').textContent = report.applied_bypass || '—';
+            document.getElementById('engine-action-box').textContent = verdict.selected_method || '—';
+            document.getElementById('verdict-box').textContent = (verdict.diagnosis || []).join(' · ') || '—';
+            const box = document.getElementById('states');
+            box.replaceChildren();
+            const states = report.network_states || {};
+            for (const [key, row] of Object.entries(states.layers || {})) {
+                const badge = document.createElement('details');
+                const title = document.createElement('summary');
+                title.textContent = [key, row.condition, row.severity, row.successes+'/'+row.attempts].join(' · ');
+                const details = document.createElement('pre');
+                details.style.whiteSpace = 'pre-wrap';
+                details.style.overflowWrap = 'anywhere';
+                details.textContent = JSON.stringify(row,null,2);
+                badge.append(title,details);
+                box.append(badge);
             }
-
-            const statesDiv = document.getElementById('states');
-            statesDiv.innerHTML = '';
-            const states = report.network_states || report.states || {};
-            for(const key in states) {
-                const val = typeof states[key] === 'object' ? JSON.stringify(states[key]) : states[key];
-                const isOk = val === 'ok' || val === true || val === 'none' || val === 'healthy';
-                const displayVal = ConditionMapper[val] || val;
-                statesDiv.innerHTML += `<div class="badge ${isOk ? 'ok' : 'fail'}">${key}: ${displayVal}</div>`;
+            const analysis = states.analysis;
+            if (analysis) {
+                const summary = document.createElement("section");
+                summary.style.width = "100%";
+                summary.dir = "auto";
+                const heading = document.createElement("strong");
+                heading.textContent = [analysis.recommendation,analysis.calibration].join(" · ");
+                summary.append(heading);
+                for (const item of analysis.findings) {
+                    const detail = document.createElement("details");
+                    const label = document.createElement("summary");
+                    label.textContent = [item.target,item.mechanism,item.impact+"/100",
+                        item.probability == null ? "uncalibrated" : "p="+item.probability].filter(Boolean).join(" · ");
+                    const evidence = document.createElement("p");
+                    evidence.textContent = JSON.stringify(item.observations)+" · "+item.alternatives.join(", ");
+                    detail.append(label,evidence);
+                    summary.append(detail);
+                }
+                for (const [key, value] of Object.entries({comparisons:analysis.comparisons,trends:analysis.trends,trials:states.trials})) {
+                    if (!value) continue;
+                    const details = document.createElement("details");
+                    const title = document.createElement("summary");
+                    title.textContent = key;
+                    const data = document.createElement("pre");
+                    data.style.cssText="white-space:pre-wrap;overflow-wrap:anywhere";
+                    data.textContent = JSON.stringify(value,null,2);
+                    details.append(title,data);
+                    summary.append(details);
+                }
+                box.append(summary);
+            }
+            if (states.selection_error) {
+                const error = document.createElement('p');
+                error.textContent = states.selection_error;
+                box.append(error);
+            }
+            if (states.quality) {
+                const quality = document.createElement('div');
+                quality.textContent = JSON.stringify(states.quality);
+                box.append(quality);
             }
         }
 
@@ -293,78 +338,17 @@
         }
 
         function updateDiagnosis(payload) {
-            if (payload.phase === 'start') {
-                if (currentDiagnosis && currentDiagnosis.phases.length > 0) {
-                    currentDiagnosis.endTime = new Date().toLocaleTimeString('fa-IR');
-                    diagnosisTimeline.unshift(currentDiagnosis);
-                }
-                currentDiagnosis = {
-                    startTime: new Date().toLocaleTimeString('fa-IR'),
-                    endTime: 'اکنون',
-                    phases: []
-                };
-                document.getElementById('phase-progress-bar').style.width = '0%';
-                document.getElementById('progress-text').innerText = '۰٪';
-                renderTimeline();
-                return;
+            const box = document.getElementById("diagnosis-timeline");
+            if (payload.phase === "start") box.replaceChildren();
+            if (payload.phase === "final") return;
+            const progress = Math.round((Number(payload.phase)||0)*100/7) + "%";
+            document.getElementById("phase-progress-bar").style.width = progress;
+            document.getElementById("progress-text").textContent = progress;
+            if (payload.status === "done") {
+                const line = document.createElement("div");
+                line.textContent = payload.name + " · " + payload.data;
+                box.append(line);
             }
-            
-            if (payload.phase === 'final') return;
-
-            if (payload.status === 'done') {
-                const progress = (payload.phase / 5) * 100;
-                document.getElementById('phase-progress-bar').style.width = `${progress}%`;
-                document.getElementById('progress-text').innerText = `${progress}%`;
-                
-                let text = '';
-                if (payload.phase === 1 && typeof payload.data === 'object') {
-                    const ext = payload.data.external ? 'برقرار است' : 'قطع شده است';
-                    const ipv6 = payload.data.ipv6 === 'ok' ? 'سالم' : 'قطع یا غیرفعال';
-                    text = `<strong>فاز ۱ (مسیریابی):</strong> ارتباط داخلی سالم است. دسترسی به شبکه خارجی ${ext}. وضعیت آدرس‌دهی IPv6: ${ipv6}.`;
-                } else if (typeof payload.data === 'string') {
-                    const mappedData = ConditionMapper[payload.data] || payload.data;
-                    if (payload.phase === 2) text = `<strong>فاز ۲ (DNS):</strong> وضعیت سیستم نام دامنه ${mappedData}.`;
-                    else if (payload.phase === 3) text = `<strong>فاز ۳ (UDP):</strong> وضعیت ترافیک پروتکل UDP ${mappedData}.`;
-                    else if (payload.phase === 4) text = `<strong>فاز ۴ (DPI):</strong> بازرسی عمیق بسته‌ها و فیلترینگ SNI ${mappedData}.`;
-                    else if (payload.phase === 5) text = `<strong>فاز ۵ (سرعت):</strong> وضعیت پهنای باند و سرعت اینترنت ${mappedData}.`;
-                }
-                
-                if (text && currentDiagnosis) {
-                    currentDiagnosis.phases.push(text);
-                    renderTimeline();
-                }
-            }
-        }
-
-        function renderTimeline() {
-            const timelineDiv = document.getElementById('diagnosis-timeline');
-            let html = '';
-            
-            if (currentDiagnosis) {
-                html += `<div class="timeline-item active">
-                    <div class="timeline-header">از ${currentDiagnosis.startTime} تا ${currentDiagnosis.endTime}</div>
-                    <div class="timeline-phases">`;
-                if (currentDiagnosis.phases.length === 0) {
-                    html += '<div style="color:var(--muted)">در حال اجرای تست‌های تشخیصی...</div>';
-                } else {
-                    currentDiagnosis.phases.forEach(p => {
-                        html += `<div class="report-paragraph">${p}</div>`;
-                    });
-                }
-                html += `</div></div>`;
-            }
-            
-            diagnosisTimeline.forEach(d => {
-                html += `<div class="timeline-item">
-                    <div class="timeline-header">از ${d.startTime} تا ${d.endTime}</div>
-                    <div class="timeline-phases">`;
-                d.phases.forEach(p => {
-                    html += `<div class="report-paragraph">${p}</div>`;
-                });
-                html += `</div></div>`;
-            });
-            
-            timelineDiv.innerHTML = html;
         }
 
         function addLog(log) {
@@ -385,114 +369,39 @@
                 return;
             }
             history.forEach(item => {
-                const score = item.data?.verdict?.severity_score || 0;
+                const score = item.data?.verdict?.severity_score;
+                if (score == null) return;
                 const bar = document.createElement('div');
                 bar.className = 'bar';
                 bar.style.height = `${score}%`;
-                bar.style.background = score > 70 ? 'var(--green)' : score > 40 ? 'var(--yellow)' : 'var(--red)';
+                bar.style.background = score >= 75 ? 'var(--red)' : score >= 25 ? 'var(--yellow)' : 'var(--green)';
                 bar.title = `Score: ${score}`;
                 chart.appendChild(bar);
             });
         }
 
-        async function connectManual(encodedLink) {
-            const link = atob(encodedLink); // Decode base64 link
-            const statusDiv = document.getElementById('sub-status');
-            statusDiv.innerText = "در حال تلاش برای اتصال دستی...";
-            statusDiv.style.color = "var(--yellow)";
-            
+        async function send(path, data) {
+            const status = document.getElementById("sub-status");
+            status.textContent = "در حال بررسی...";
             try {
-                const res = await fetch('/api/configs/connect', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
-                    body: JSON.stringify({link: link})
+                const response = await fetch("/api/configs/"+path, {
+                    method:"POST", headers:{"Content-Type":"application/json",Authorization:"Bearer "+token},
+                    body:JSON.stringify(data)
                 });
-                const data = await res.json();
-                if(res.ok) {
-                    statusDiv.innerText = "در حال اتصال... وضعیت را در داشبورد بالا ببینید.";
-                    statusDiv.style.color = "var(--blue)";
-                } else {
-                    throw new Error(data.error || "Engine not ready");
-                }
-            } catch(e) {
-                statusDiv.innerText = `خطا: ${e.message}`;
-                statusDiv.style.color = "var(--red)";
-            }
+                const result = await response.json();
+                status.textContent = response.ok && result.success !== false ? "موفق" : (result.error || "دریافت کامل نشد");
+                await fetchConfigs();
+            } catch { status.textContent = "خطای ارتباط"; }
+        }
+        function connectManual(id) { return send("connect",{id}); }
+        function saveSub() {
+            const field = document.getElementById("sub-url");
+            if (field.value) return send("subscription",{urls:[field.value]});
         }
 
-        function handleFetchResult(payload) {
-            // A fetch cycle just rewrote cnfg.json — refresh the config list
-            // in every open dashboard, whether or not this tab is waiting
-            // for a result (covers automatic orchestrator fetches too).
-            fetchConfigs();
-
-            // Only this tab's pending saveSub() gets the detailed message;
-            // unrelated fetch events leave the status text untouched.
-            if (!pendingFetchResult) return;
-            pendingFetchResult = false;
-            if (fetchResultTimeoutId) { clearTimeout(fetchResultTimeoutId); fetchResultTimeoutId = null; }
-
-            const statusDiv = document.getElementById('sub-status');
-            const count = (payload && typeof payload.count === 'number') ? payload.count : 0;
-
-            if (payload && payload.success && count > 0) {
-                statusDiv.innerText = `دریافت کانفیگ‌ها کامل شد: ${count} کانفیگ قابل استفاده پیدا شد.`;
-                statusDiv.style.color = "var(--green)";
-            } else if (payload && payload.success) {
-                statusDiv.innerText = "دریافت کانفیگ‌ها کامل شد، اما هیچ کانفیگ قابل استفاده‌ای پیدا نشد.";
-                statusDiv.style.color = "var(--yellow)";
-            } else {
-                statusDiv.innerText = "دریافت کانفیگ‌ها با خطا مواجه شد. جزئیات در لاگ‌های سیستم.";
-                statusDiv.style.color = "var(--red)";
-            }
-        }
-
-        async function saveSub() {
-            const url = document.getElementById('sub-url').value;
-            if(!url) return;
-            const statusDiv = document.getElementById('sub-status');
-            statusDiv.innerText = "در حال ذخیره و دریافت کانفیگ‌ها...";
-            statusDiv.style.color = "var(--yellow)";
-            try {
-                const res = await fetch('/api/configs/subscription', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
-                    body: JSON.stringify({urls: [url]})
-                });
-                const data = await res.json();
-                if(res.ok) {
-                    // No static "done" message anymore: mark this tab as
-                    // waiting and let the config_fetch_result WebSocket event
-                    // (handleFetchResult) show the real outcome — config
-                    // count or error — exactly when the engine finishes.
-                    pendingFetchResult = true;
-                    statusDiv.innerText = "لینک ذخیره شد. در حال دریافت کانفیگ‌ها... (نتیجه پس از پایان دریافت نمایش داده می‌شود)";
-                    statusDiv.style.color = "var(--green)";
-
-                    // Safety net: if no event ever arrives (older engine
-                    // build without the broadcast, or a dropped socket),
-                    // stop waiting after FETCH_RESULT_TIMEOUT_MS.
-                    if (fetchResultTimeoutId) clearTimeout(fetchResultTimeoutId);
-                    fetchResultTimeoutId = setTimeout(() => {
-                        fetchResultTimeoutId = null;
-                        if (!pendingFetchResult) return;
-                        pendingFetchResult = false;
-                        statusDiv.innerText = "مهلت انتظار برای نتیجه‌ی دریافت به پایان رسید. نتیجه را در لاگ‌های سیستم بررسی کنید.";
-                        statusDiv.style.color = "var(--red)";
-                        fetchConfigs();
-                    }, FETCH_RESULT_TIMEOUT_MS);
-                } else {
-                    throw new Error(data.error);
-                }
-            } catch(e) {
-                statusDiv.innerText = `خطا: ${e.message}`;
-                statusDiv.style.color = "var(--red)";
-            }
-        }
-
-        async function testConfig() {
+        async function testConfig(id) {
             const link = document.getElementById('config-link').value;
-            if(!link) return;
+            if(!id && !link) return;
             const resultDiv = document.getElementById('test-result');
             resultDiv.innerText = "در حال تست اتصال به سرور...";
             resultDiv.style.color = "var(--yellow)";
@@ -500,12 +409,18 @@
                 const res = await fetch('/api/configs/test', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
-                    body: JSON.stringify({link: link})
+                    body: JSON.stringify(id ? {id} : {link})
                 });
                 const data = await res.json();
                 if(res.ok) {
-                    resultDiv.innerText = `پروتکل: ${data.parsed.protocol} | تاخیر: ${data.latency ? data.latency + ' ms' : 'ناموفق'}`;
-                    resultDiv.style.color = data.latency ? "var(--green)" : "var(--red)";
+                    const q = data.quality || {};
+                    const info = [data.parsed.protocol, data.status];
+                    if (data.latency != null) info.push(data.latency + " ms");
+                    if (q.throughput != null) info.push(q.throughput + " kbps");
+                    if (q.targets_ms) info.push(Object.values(q.targets_ms).filter(x => x !== null).length + "/3 HTTPS");
+                    if (data.control?.status) info.push(data.control.status);
+                    resultDiv.textContent = info.join(" · ");
+                    resultDiv.style.color = data.passed ? "var(--green)" : data.status === "tcp_only" ? "var(--yellow)" : "var(--red)";
                 } else {
                     throw new Error(data.error);
                 }

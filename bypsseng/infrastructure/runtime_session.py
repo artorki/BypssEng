@@ -1,13 +1,25 @@
-import socket
 import logging
-from typing import Optional, Dict
+import socket
+from typing import Dict, Optional
 
 logger = logging.getLogger("NetAnalyzer")
 
-class RuntimeSession:
 
+class RuntimeSession:
     def __init__(self):
         self._reserved_sockets = []
+        self.active = None
+        self.states = {}
+        self.quality = {}
+        self.trial_quality = {}
+        self.failures = 0
+        self.disconnects = 0
+        self.outage_since = None
+        self.workspace = None
+        self.generation = 0
+        self.started_at = None
+        self.required = []
+        self.history_key = None
         self.local_socks_port: Optional[int] = None
         self.local_http_port: Optional[int] = None
 

@@ -3,7 +3,7 @@ import time
 import json
 import logging
 from tests.failure_injector import FailureInjector
-from engine.state_machine import StateMachine, EngineState
+from bypsseng.engine.state_machine import StateMachine, EngineState
 from bypsseng.domain.conditions import NetworkCondition
 
 logger = logging.getLogger("NetAnalyzer")

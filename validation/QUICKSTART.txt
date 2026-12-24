@@ -1,0 +1,25 @@
+BypssEng 3.2.0 for Windows x64
+
+Extract the whole folder, including _internal. No separate Python installation is required.
+This is an unsigned release. Compare the ZIP with the separately provided SHA-256.
+
+1. From a terminal in the extracted folder run .\BypssEng.exe --self-test
+   This checks the included Xray core, assets, SQLite and loopback dashboard offline.
+2. Put your own cnfg.json in %USERPROFILE%\.bypsseng or set BYPSSENG_DATA to its directory.
+   No accounts or personal credentials are bundled. Use a current profile from your provider.
+3. For an isolated live check, run
+   .\BypssEng.exe --field --live --jobs 1 --output personal-check.json
+   Add --worker to include a configured Worker. Tests contact remote endpoints and
+   download bounded speed samples when HTTPS succeeds. These tests leave Windows
+   proxy settings unchanged. Use a fresh output path for each run.
+4. Run .\BypssEng.exe to open the local dashboard. Normal mode may change Windows
+   proxy settings. Avoid managing the same settings with another proxy client.
+   Use Ctrl+C in the console for a clean exit. Closing the browser leaves the engine running.
+
+A TCP response or WebSocket upgrade alone does not establish working internet transit.
+A healthy direct connection can remain selected. See OPERATIONS.md for details.
+The shipped Xray core, data and license are in _internal\bypsseng\bin.
+Xray release and source are at https://github.com/XTLS/Xray-core/releases/tag/v26.12.22
+
+
+Use --verify-failover with the live field command to require two verified, distinct host names or addresses. It retests the fastest two passing hosts, checks each six times at five-second intervals, stops only the isolated primary client and measures recovery through the second. It writes a report and exits with code 2 if verification fails or there are too few passing hosts. Distinct names alone cannot establish independent network paths. This is a short test and can download additional speed samples.

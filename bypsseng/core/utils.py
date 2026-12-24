@@ -1,15 +1,11 @@
-import os
-import sys
+import base64
 import json
+import logging
+import os
 import platform
 import shutil
-import random
-import base64
-import re
-import ipaddress
-import logging
-from urllib.parse import urlparse, parse_qs, unquote
-from typing import Dict, Any, Optional, List, Tuple
+from typing import Any, Dict, Optional
+from urllib.parse import parse_qs, unquote, urlparse
 
 logger = logging.getLogger("NetAnalyzer")
 
@@ -36,18 +32,22 @@ def find_binary(name: str, core_dir: str) -> Optional[str]:
     return path if path else None
 
 
-def atomic_write_json(filepath: str, data: Dict[str, Any]) -> None:
-    tmp_path = filepath + ".tmp"
+def atomic_write_json(filepath, data):
+    import tempfile
+
+    path = os.path.abspath(filepath)
+    directory = os.path.dirname(path)
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=directory)
     try:
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=4)
-        os.replace(tmp_path, filepath)
-        try:
-            os.chmod(filepath, 0o600)
-        except Exception:
-            pass
-    except Exception as e:
-        logger.error(f"Failed to write {filepath}: {e}")
+        with os.fdopen(fd, "w", encoding="utf8") as out:
+            json.dump(data, out, indent=2)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
 
 
 def b64_decode(s: str) -> str:
@@ -85,10 +85,8 @@ def parse_config_link(link: str) -> Dict[str, Any]:
         else:
             return {"protocol": "unsupported", "raw_link": link}
 
-    except Exception as e:
-        logger.debug(
-            f"Failed to parse config link (filtered as unsupported). Error: {e}"
-        )
+    except Exception:
+        logger.debug("Invalid configuration")
         return {"protocol": "unsupported", "raw_link": link}
 
 
@@ -118,8 +116,8 @@ def _parse_vmess(link: str) -> Dict[str, Any]:
         ):
             raise ValueError("Missing VMess core parameters")
         return creds
-    except Exception as e:
-        logger.debug(f"VMess parse error (filtered as unsupported): {e}")
+    except Exception:
+        logger.debug("Invalid VMess entry")
         return {"protocol": "unsupported", "raw_link": link}
 
 
@@ -155,8 +153,8 @@ def _parse_ss(link: str) -> Dict[str, Any]:
         if not creds.get("ss_server_ip") or not creds.get("ss_port"):
             raise ValueError("Missing SS core parameters")
         return creds
-    except Exception as e:
-        logger.debug(f"SS parse error (filtered as unsupported): {e}")
+    except Exception:
+        logger.debug("Invalid SS entry")
         return {"protocol": "unsupported", "raw_link": link}
 
 
@@ -168,14 +166,21 @@ def _parse_vless(parsed, link: str) -> Dict[str, Any]:
     creds["vless_server_ip"] = parsed.hostname
     creds["vless_port"] = parsed.port
     creds["vless_uuid"] = unquote(parsed.username)
-    creds["vless_security"] = params.get("security", ["none"])[0]
+    creds["vless_security"] = params.get("security", ["none"])[0].lower()
+    creds["vless_encryption"] = params.get("encryption", ["none"])[0]
     creds["vless_type"] = params.get("type", ["tcp"])[0]
     creds["vless_sni"] = params.get("sni", [""])[0]
     creds["vless_host"] = params.get("host", [""])[0]
-    creds["vless_path"] = unquote(params.get("path", ["/"])[0])
+    creds["vless_path"] = params.get("path", ["/"])[0]
     creds["vless_public_key"] = params.get("pbk", [""])[0]
     creds["vless_short_id"] = params.get("sid", [""])[0]
     creds["vless_service_name"] = params.get("serviceName", [""])[0]
+    creds["vless_mode"] = params.get("mode", ["auto"])[0]
+    creds["vless_alpn"] = [
+        item for item in params.get("alpn", [""])[0].split(",") if item
+    ]
+    creds["vless_fp"] = params.get("fp", [""])[0]
+    creds["vless_spider"] = params.get("spx", ["/"])[0]
     creds["vless_flow"] = params.get("flow", [""])[0]
     return creds
 
@@ -215,7 +220,9 @@ def _parse_tuic(parsed, link: str) -> Dict[str, Any]:
     creds["tuic_server_ip"] = parsed.hostname
     creds["tuic_port"] = parsed.port
     creds["tuic_uuid"] = unquote(parsed.username)
-    creds["tuic_password"] = params.get("password", [""])[0]
+    creds["tuic_password"] = (
+        unquote(parsed.password or "") or params.get("password", [""])[0]
+    )
     creds["tuic_sni"] = params.get("sni", [""])[0]
     creds["tuic_alpn"] = params.get("alpn", ["h3"])[0]
     creds["tuic_insecure"] = params.get("insecure", ["0"])[0] == "1"
@@ -260,49 +267,14 @@ def get_proto_prefix(proto: str) -> str:
     return proto
 
 
-def random_spider_x() -> str:
-    paths = [
-        "/",
-        "",
-        "/index.html",
-        "/home",
-        "/api/v1/status",
-        "/static/img/logo.png",
-        "/robots.txt",
-        "/search?q=",
-        "/en/",
-        "/blog/",
-    ]
-    return random.choice(paths)
-
-
-def get_less_popular_sni() -> str:
-    snis = [
-        "www.samsung.com",
-        "www.amd.com",
-        "www.nvidia.com",
-        "addons.mozilla.org",
-        "www.icloud.com",
-        "www.tesla.com",
-        "www.lovelive-anime.jp",
-        "www.cpanel.net",
-    ]
-    return random.choice(snis)
-
-
-def get_dynamic_tls_settings(dpi_state: str = "none") -> Dict[str, Any]:
-    fingerprints = ["chrome", "firefox", "safari", "edge", "ios", "random"]
-    if dpi_state in ["dpi_aggressive", "dpi_rst"]:
-        lengths = ["10-50", "50-100", "20-80", "100-200"]
-        intervals = ["1-3", "3-5", "5-10"]
-    else:
-        lengths = ["50-100", "100-200", "200-300"]
-        intervals = ["5-10", "10-15"]
+def get_dynamic_tls_settings(dpi_state="none"):
+    # Reproducible profiles. A successful request does not prove concealment.
+    elevated = dpi_state in ("dpi_aggressive", "dpi_rst", "selective_denial")
     return {
-        "fingerprint": random.choice(fingerprints),
+        "fingerprint": "chrome",
         "fragment": {
             "packets": "tlshello",
-            "length": random.choice(lengths),
-            "interval": random.choice(intervals),
+            "length": "50-100" if elevated else "100-200",
+            "interval": "3-5" if elevated else "5-10",
         },
     }

@@ -16,3 +16,24 @@ Thumbs.db
 # IDE (Optional)
 .vscode/
 .idea/
+/cnfg.json
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+# Private settings, diagnostics, and build output
+cnfg.json
+.env
+.env.*
+*.pem
+*.key
+*.db
+*.db-*
+*.log
+*.sqlite*
+network_report.json
+state.json
+validation/*.json
+.venv/
+venv/

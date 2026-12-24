@@ -1,140 +1,162 @@
-import asyncio
-import time
-import aiohttp
-import logging
-from core.logger import log
-from core.network import get_resolver
-from config.models import CONFIG
-from bypsseng.domain.models import DiagnosisResult
-from bypsseng.domain.conditions import NetworkCondition
+"""Matched, verified HTTPS observations. No packet interception or altered SNI."""
 
-logger = logging.getLogger("NetAnalyzer")
+import asyncio
+import ipaddress
+import socket
+import ssl
+import time
+from contextlib import suppress
+
+from bypsseng.core.network import get_resolver
+from bypsseng.domain.models import DiagnosisResult
+
+HOSTS = {
+    "google": "www.google.com",
+    "youtube": "www.youtube.com",
+    "cloudflare": "cp.cloudflare.com",
+}
+
+
+async def observe(host, resolver, context, iteration):
+    writer = None
+    stage = "dns"
+    sample = {"ok": False, "target": host, "ms": {}}
+    start = time.perf_counter()
+
+    def mark():
+        sample["ms"][stage] = round(1000 * (time.perf_counter() - start), 2)
+
+    try:
+        async with asyncio.timeout(5):
+            if resolver is None:
+                answers = await asyncio.get_running_loop().getaddrinfo(
+                    host, 443, family=socket.AF_INET, type=socket.SOCK_STREAM
+                )
+                ips = [entry[4][0] for entry in answers]
+            else:
+                ips = [
+                    r["host"]
+                    for r in await resolver.resolve(host, 443, family=socket.AF_INET)
+                ]
+            ips = sorted(set(ips))
+            if not ips:
+                raise socket.gaierror()
+            ip = ips[iteration % len(ips)]
+            if not ipaddress.ip_address(ip).is_global:
+                sample.update(stage=stage, status="non_public_answer")
+                return sample
+            # Compare address sets within this round only. Never persist resolved addresses.
+            sample["_address"] = ip
+            mark()
+            stage = "tcp"
+            reader, writer = await asyncio.open_connection(ip, 443, limit=8192)
+            mark()
+            stage = "tls"
+            await writer.start_tls(
+                context, server_hostname=host, ssl_handshake_timeout=3
+            )
+            mark()
+            stage = "http"
+            writer.write(
+                f"GET /generate_204 HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n".encode(
+                    "ascii"
+                )
+            )
+            await writer.drain()
+            status = (await reader.readline()).split()
+            if (
+                len(status) < 2
+                or not status[0].startswith(b"HTTP/")
+                or not status[1].isdigit()
+            ):
+                raise ValueError()
+            code = int(status[1])
+            mark()
+            sample.update(
+                ok=code == 204,
+                code=code,
+                status="ok"
+                if code == 204
+                else "denied"
+                if code in (403, 451)
+                else "unexpected_http",
+            )
+    except TimeoutError:
+        sample["status"] = "timeout"
+    except ssl.SSLCertVerificationError:
+        sample["status"] = "certificate_error"
+    except ssl.SSLError:
+        sample["status"] = "handshake_error"
+    except (ConnectionResetError, BrokenPipeError):
+        sample["status"] = "reset"
+    except ConnectionRefusedError:
+        sample["status"] = "refused"
+    except (OSError, ValueError, asyncio.IncompleteReadError) as exc:
+        sample["status"] = type(exc).__name__
+    finally:
+        sample.update(
+            stage=stage, latency=round(1000 * (time.perf_counter() - start), 2)
+        )
+        if writer:
+            writer.close()
+            with suppress(OSError, TimeoutError):
+                await asyncio.wait_for(writer.wait_closed(), 0.3)
+    return sample
 
 
 async def test_dpi_layer():
-
-    log("Phase 4: Checking Deep Packet Inspection (Behavioral & SNI)...", "HEADER")
-
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36"
-    }
-    targets = {
-        "youtube": "https://www.youtube.com/generate_204",
-        "google": "https://www.google.com/generate_204",
-    }
-
-    results = {}
-    resolver = get_resolver(nameservers=["1.1.1.1", "8.8.8.8", "9.9.9.9"])
-    connector = aiohttp.TCPConnector(
-        force_close=True, enable_cleanup_closed=True, resolver=resolver
-    )
-
+    context = ssl.create_default_context()
+    context.set_alpn_protocols(["http/1.1"])
+    samples = {}
     try:
-        async with aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=10),
-            headers=headers,
-            trust_env=False,
-            connector=connector,
-        ) as session:
-            for name, url in targets.items():
-                try:
-                    start = time.time()
-                    async with session.get(url, allow_redirects=False) as resp:
-                        latency = round((time.time() - start) * 1000, 2)
-                        body = await resp.read()
-                        loc = resp.headers.get("Location", "")
-
-                        if name == "youtube":
-                            if resp.status in (200, 204) and len(body) == 0:
-                                results[name] = {"status": "ok", "latency": latency}
-                            elif resp.status in (301, 302) and (
-                                "consent.google.com" in loc or "www.google.com" in loc
-                            ):
-                                results[name] = {"status": "ok", "latency": latency}
-                            elif "10.10.34.34" in loc or (
-                                b"filter" in body.lower() and b"blocked" in body.lower()
-                            ):
-                                results[name] = {
-                                    "status": "blocked",
-                                    "latency": latency,
-                                    "code": resp.status,
-                                }
-                            else:
-                                results[name] = {
-                                    "status": "unknown",
-                                    "latency": latency,
-                                    "code": resp.status,
-                                }
-                        elif name == "google":
-                            if resp.status in (200, 204) and len(body) == 0:
-                                results[name] = {"status": "ok", "latency": latency}
-                            elif (
-                                resp.status in (301, 302)
-                                and "consent.google.com" in loc
-                            ):
-                                results[name] = {"status": "ok", "latency": latency}
-                            else:
-                                results[name] = {
-                                    "status": "unknown",
-                                    "latency": latency,
-                                    "code": resp.status,
-                                }
-                except asyncio.TimeoutError:
-                    results[name] = {"status": "timeout", "latency": None}
-                except aiohttp.ClientConnectorError as e:
-                    results[name] = {"status": "error", "latency": None, "msg": str(e)}
-                except Exception as e:
-                    logger.debug(f"DPI test error for {url}: {e}")
-                    results[name] = {"status": "unknown", "latency": None}
-
-        ggl_res = results.get("google", {}).get("status", "unknown")
-        yt_res = results.get("youtube", {}).get("status", "unknown")
-
-        evidence = [
-            f"google={ggl_res}({results.get('google', {}).get('latency', 'N/A')}ms)",
-            f"youtube={yt_res}({results.get('youtube', {}).get('latency', 'N/A')}ms)",
-        ]
-
-        if ggl_res == "ok":
-            if yt_res == "blocked":
-                return DiagnosisResult(
-                    condition=NetworkCondition.DPI_RST.value,
-                    confidence=0.85,
-                    evidence=evidence + ["google_ok", "youtube_blocked"],
-                    severity="high",
-                )
-            elif yt_res == "ok":
-                return DiagnosisResult(
-                    condition=NetworkCondition.DPI_NONE.value,
-                    confidence=1.0,
-                    evidence=evidence,
-                    severity="none",
-                )
-
-        if ggl_res in ("blocked", "unknown", "timeout", "error") and yt_res in (
-            "blocked",
-            "unknown",
-            "timeout",
-            "error",
-        ):
-            return DiagnosisResult(
-                condition=NetworkCondition.DPI_AGGRESSIVE.value,
-                confidence=0.90,
-                evidence=evidence + ["google_blocked", "youtube_blocked"],
-                severity="critical",
+        resolver = get_resolver(nameservers=["1.1.1.1", "8.8.8.8"])
+    except (ImportError, RuntimeError, OSError):
+        resolver = None
+    try:
+        for i in range(3):
+            jobs = [
+                (key, route, observe(host, r, context, i))
+                for key, host in HOSTS.items()
+                for route, r in (("system", None), ("alternate", resolver))
+                if route == "system" or r is not None
+            ]
+            results = await asyncio.gather(
+                *(job for _, _, job in jobs), return_exceptions=True
             )
-
+            addresses = {}
+            for (key, route, _), row in zip(jobs, results):
+                if isinstance(row, BaseException):
+                    row = {
+                        "ok": False,
+                        "stage": "unknown",
+                        "status": type(row).__name__,
+                    }
+                address = row.pop("_address", None)
+                if route == "system":
+                    addresses[key] = address
+                elif address and addresses.get(key):
+                    row["same_address"] = address == addresses[key]
+                row.update(service=key, route=route, round=i)
+                samples[f"{key}:{route}:{i}"] = row
+            if i < 2:
+                await asyncio.sleep(0.15)
+    finally:
+        if resolver:
+            await resolver.close()
+    successes = sum(r["ok"] for r in samples.values())
+    evidence = [f"verified={successes}/{len(samples)}"]
+    if successes == len(samples):
+        return DiagnosisResult("https_ok", 1, evidence, "none", samples, "paired_https")
+    if not successes:
         return DiagnosisResult(
-            condition=NetworkCondition.DPI_UNKNOWN.value,
-            confidence=0.5,
-            evidence=evidence + ["unspecified_error"],
-            severity="low",
+            "dpi_unknown", 0, evidence, "unknown", samples, "paired_https"
         )
-    except Exception as e:
-        logger.error(f"DPI test critical error: {e}")
-        return DiagnosisResult(
-            condition=NetworkCondition.DPI_UNKNOWN.value,
-            confidence=0.5,
-            evidence=[f"error={str(e)}"],
-            severity="low",
-        )
+    denied = any(row["status"] == "denied" for row in samples.values())
+    return DiagnosisResult(
+        "selective_denial" if denied else "https_partial",
+        0,
+        evidence,
+        "high" if denied else "medium",
+        samples,
+        "paired_https",
+    )

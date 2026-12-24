@@ -1,5 +1,5 @@
-from enum import Enum
 import logging
+from enum import Enum
 
 logger = logging.getLogger("NetAnalyzer")
 
@@ -19,7 +19,6 @@ class EngineState(Enum):
 
 
 class StateMachine:
-
     def __init__(self):
         self.state = EngineState.INIT
 
@@ -31,6 +30,7 @@ class StateMachine:
                 EngineState.RESELECTING,
             ],
             EngineState.DIAGNOSIS_READY: [
+                EngineState.MONITORING,
                 EngineState.SELECTING,
                 EngineState.RESELECTING,
             ],
@@ -39,14 +39,16 @@ class StateMachine:
             EngineState.VERIFYING: [EngineState.ACTIVE, EngineState.DEGRADED],
             EngineState.ACTIVE: [EngineState.MONITORING, EngineState.DEGRADED],
             EngineState.MONITORING: [EngineState.DEGRADED, EngineState.RESELECTING],
-            EngineState.DEGRADED: [EngineState.RESELECTING],
+            EngineState.DEGRADED: [
+                EngineState.RESELECTING,
+                EngineState.DIAGNOSIS_READY,
+            ],
             EngineState.RESELECTING: [EngineState.DIAGNOSING],
         }
 
     def transition(self, new_state):
 
         if new_state in self.transitions.get(self.state, []):
-
             logger.debug(f"State transition: {self.state.value} -> {new_state.value}")
             self.state = new_state
             return True

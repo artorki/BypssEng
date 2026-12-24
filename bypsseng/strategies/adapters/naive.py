@@ -1,6 +1,6 @@
 import os
-from strategies.base import Strategy
-from core.utils import atomic_write_json
+from bypsseng.strategies.base import Strategy
+from bypsseng.core.utils import atomic_write_json
 import logging
 
 logger = logging.getLogger("NetAnalyzer")

@@ -1,12 +1,12 @@
 from enum import Enum
 from typing import Optional, Dict, Any
-from strategies.adapters.xray import XrayStrategy
-from strategies.adapters.hysteria import HysteriaStrategy
-from strategies.adapters.tuic import TuicStrategy
-from strategies.adapters.naive import NaiveStrategy
-from strategies.adapters.tor import TorStrategy
-from strategies.adapters.psiphon import PsiphonStrategy
-from strategies.adapters.dnstt import DnsttStrategy
+from bypsseng.strategies.adapters.xray import XrayStrategy
+from bypsseng.strategies.adapters.hysteria import HysteriaStrategy
+from bypsseng.strategies.adapters.tuic import TuicStrategy
+from bypsseng.strategies.adapters.naive import NaiveStrategy
+from bypsseng.strategies.adapters.tor import TorStrategy
+from bypsseng.strategies.adapters.psiphon import PsiphonStrategy
+from bypsseng.strategies.adapters.dnstt import DnsttStrategy
 import logging
 
 logger = logging.getLogger("NetAnalyzer")

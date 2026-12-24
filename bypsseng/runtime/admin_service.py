@@ -4,7 +4,7 @@ import os
 import time
 import logging
 from typing import Optional, Dict, Any, Callable
-from core.logger import log
+from bypsseng.core.logger import log
 
 logger = logging.getLogger("NetAnalyzer")
 

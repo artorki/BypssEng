@@ -2,7 +2,7 @@ import asyncio
 import logging
 import os
 
-from strategies.base import Strategy
+from bypsseng.strategies.base import Strategy
 
 logger = logging.getLogger("NetAnalyzer")
 

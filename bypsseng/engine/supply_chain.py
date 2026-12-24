@@ -1,23 +1,21 @@
-import os
-import json
 import hashlib
-import aiohttp
+import json
 import logging
-from core.logger import log
+import os
+
+import aiohttp
+
+from bypsseng.core.logger import log
 
 logger = logging.getLogger("NetAnalyzer")
 
 
 class SupplyChainManager:
-
     def __init__(self, base_dir: str):
         self.base_dir = base_dir
         self.third_party_dir = os.path.join(base_dir, "third_party")
         self.data_dir = os.path.join(base_dir, "Data")
         self.manifest_path = os.path.join(self.third_party_dir, "manifest.json")
-
-        os.makedirs(self.third_party_dir, exist_ok=True)
-        os.makedirs(self.data_dir, exist_ok=True)
 
         self.manifest = self._load_manifest()
 
@@ -54,6 +52,25 @@ class SupplyChainManager:
             "ERROR",
         )
         return False
+
+    async def preflight(self, paths, pins):
+        verified = {}
+        assets = {item["name"]: item for item in self.manifest.get("assets", [])}
+        for name, path in paths.items():
+            if not path or not os.path.isfile(path) or not os.access(path, os.X_OK):
+                continue
+            asset = assets.get(
+                {"psiphon": "psiphon-tunnel-core", "snowflake": "snowflake-client"}.get(
+                    name, name
+                ),
+                {},
+            )
+            digest = pins.get(name) or asset.get("sha256")
+            if digest and await self.verify_hash(path, digest):
+                verified[name] = os.path.abspath(path)
+            else:
+                logger.warning("Skipping unverified component %s", name)
+        return verified
 
     async def download_asset(self, asset_name: str) -> bool:
 
@@ -108,7 +125,6 @@ class SupplyChainManager:
                 )
                 return True
             else:
-
                 if os.path.exists(tmp_path):
                     os.remove(tmp_path)
                 logger.error(

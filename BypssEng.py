@@ -1,519 +1,507 @@
-import asyncio
-import logging
+"""CLI and shared application lifecycle."""
+
 import argparse
-import os
-import sys
-import time
+import asyncio
 import json
-import platform
-import inspect
-import socket
-import importlib.util
+import logging
+import os
+import time
+from contextlib import asynccontextmanager, contextmanager
+from pathlib import Path
 
-PACKAGE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bypsseng")
-if PACKAGE_DIR not in sys.path:
-    sys.path.insert(0, PACKAGE_DIR)
-
-from core.logger import log, Colors
-from config.models import CONFIG
-from engine.orchestrator import Orchestrator
+from bypsseng.config.models import CONFIG
+from bypsseng.core import cnfg
+from bypsseng.core.logger import log
+from bypsseng.core.utils import (
+    atomic_write_json,
+    find_binary,
+    get_proto_prefix,
+    parse_config_link,
+)
+from bypsseng.decision import planner
+from bypsseng.decision.scorer import context_key, endpoint_key
+from bypsseng.diagnosis.calibration import train_file
 from bypsseng.domain.models import DecisionExplanation
-from infrastructure.system_network import SystemNetworkManager
-from infrastructure.runtime_session import RuntimeSession
-from runtime.process import pm
-from strategies.registry import get_strategy
-from strategies.adapters.tor import start_bootstrap_tor
-from decision.scorer import score_strategy
-from telemetry.storage import TelemetryDB
-from telemetry.statistics import AdaptiveStatistics
-from core.utils import parse_config_link, find_binary, atomic_write_json
-from diagnosis.health import scan_clean_cdn_ips
-import aiohttp
+from bypsseng.engine.orchestrator import Orchestrator, verdict
+from bypsseng.engine.supply_chain import SupplyChainManager
+from bypsseng.infrastructure.runtime_session import RuntimeSession
+from bypsseng.infrastructure.system_network import SystemNetworkManager
+from bypsseng.runtime.process import pm
+from bypsseng.runtime.transaction import connect
+from bypsseng.strategies.registry import get_strategy
+from bypsseng.telemetry import timeline
+from bypsseng.telemetry.statistics import AdaptiveStatistics
+from bypsseng.telemetry.storage import TelemetryDB
 
-APP_DIR = PACKAGE_DIR
-BIN_DIR = os.path.join(APP_DIR, "bin")
-DATA_DIR = os.path.join(APP_DIR, "Data")
-os.makedirs(DATA_DIR, exist_ok=True)
-
+APP_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bypsseng")
+source = Path(APP_DIR).parent
+default_dir = (
+    Path(APP_DIR) / "Data"
+    if (source / "pyproject.toml").exists()
+    else Path.home() / ".bypsseng"
+)
+DATA_DIR = os.path.abspath(os.getenv("BYPSSENG_DATA", default_dir))
+BIN_DIR = os.path.abspath(os.getenv("BYPSSENG_BIN", os.path.join(APP_DIR, "bin")))
 STATE_FILE = os.path.join(DATA_DIR, "state.json")
 UNIFIED_CONFIG_FILE = os.path.join(DATA_DIR, "cnfg.json")
+LEGACY = str(source / "cnfg.json") if (source / "pyproject.toml").exists() else None
 REPORT_FILE = os.path.join(DATA_DIR, "network_report.json")
 DB_PATH = os.path.join(DATA_DIR, "telemetry.db")
-CORE_DIR = os.path.join(APP_DIR, "core")
-
-logger = logging.getLogger("NetAnalyzer")
-DIAGNOSE_ONLY = False
-
-_direct_fetch_failed = False
+BINARY_PATHS = {}
 _fetch_lock = asyncio.Lock()
-_fetch_task = None
-
+_selection = asyncio.Lock()
+_engine = None
 config_fetch_result_callback = None
+logger = logging.getLogger("NetAnalyzer")
 
-_runtime_session = None
-_net_manager = None
-
-BINARY_PATHS = {
-    "xray": find_binary("xray", BIN_DIR), 
-    "hysteria": find_binary("hysteria", BIN_DIR),
-    "tor": find_binary("tor", BIN_DIR), 
-    "snowflake": find_binary("snowflake-client", BIN_DIR),
-    "lyrebird": find_binary("lyrebird", BIN_DIR), 
-    "tuic": find_binary("tuic", BIN_DIR),
-    "naive": find_binary("naive", BIN_DIR), 
-    "psiphon": find_binary("psiphon-tunnel-core", BIN_DIR),
-    "dnstt-client": find_binary("dnstt-client", BIN_DIR),
-}
 
 def load_unified_config():
-    default = {"personal_configs": [], "collected_configs": [], "subscription_urls": [], "warp": None, "cloudflare_worker": None}
-    if not os.path.exists(UNIFIED_CONFIG_FILE):
-        return default
-    try:
-        with open(UNIFIED_CONFIG_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            return {**default, **data}
-    except Exception:
-        return default
+    return cnfg.load_config(UNIFIED_CONFIG_FILE, LEGACY)
 
-def generate_network_report(states, applied_bypass="none", diagnosis=None, selected_method=None):
-    if not diagnosis:
-        diagnosis = []
-    if not selected_method:
-        selected_method = "unknown"
-    
-    confidence = "low"
-    severity_score = 30
-    if selected_method == "healthy":
-        confidence = "high"
-        severity_score = 100
-    elif selected_method == "starting":
-        confidence = "low"
-        severity_score = 0
-    elif selected_method == "failed":
-        confidence = "low"
-        severity_score = 10
-    
-    report = {
-        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
-        "network_states": states, 
-        "applied_bypass": applied_bypass, 
-        "verdict": {
-            "diagnosis": diagnosis, 
-            "selected_method": selected_method, 
-            "confidence": confidence, 
-            "severity_score": severity_score
-        }
-    }
-    try:
-        atomic_write_json(REPORT_FILE, report)
-    except Exception as e:
-        logger.error(f"Report write failed: {e}")
-    return report.get("verdict")
 
-def is_root_or_admin():
-    if platform.system().lower() == 'windows':
-        try:
-            import ctypes
-            return ctypes.windll.shell32.IsUserAnAdmin() != 0
-        except:
-            return False
-    return hasattr(os, 'geteuid') and os.geteuid() == 0
-
-def load_state():
-    if os.path.exists(STATE_FILE):
-        try:
-            with open(STATE_FILE, "r") as f:
-                return json.load(f)
-        except Exception:
-            return {}
-    return {}
-
-def _has_usable_configs():
-    try:
-        with open(UNIFIED_CONFIG_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        return len(data.get("personal_configs", [])) > 0 or len(data.get("collected_configs", [])) > 0
-    except Exception:
-        return False
-
-def _notify_config_fetch_result(success=True):
-    if config_fetch_result_callback is None:
-        return
-    try:
-        cfg = load_unified_config()
-        count = len(cfg.get("personal_configs", [])) + len(cfg.get("collected_configs", []))
-        config_fetch_result_callback(count, success)
-    except Exception as e:
-        logger.debug(f"Config fetch result callback failed: {e}")
-
-async def _launch_bootstrap_tor(bootstrap_timeout=90):
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        sock.bind(("127.0.0.1", 0))
-        socks_port = sock.getsockname()[1]
-    finally:
-        sock.close()
-
-    proc, socks_url = await start_bootstrap_tor(
-        socks_port=socks_port,
-        tor_binary=BINARY_PATHS.get("tor"),
-        snowflake_binary=BINARY_PATHS.get("snowflake"),
-        data_dir=os.path.join(DATA_DIR, "bootstrap_tor"),
-        bootstrap_timeout=bootstrap_timeout,
+def generate_network_report(
+    states, applied_bypass="none", diagnosis=None, selected_method=None
+):
+    report = dict(
+        timestamp=time.strftime("%Y-%m-%dT%H:%M:%S"),
+        network_states=states,
+        applied_bypass=applied_bypass,
+        verdict=dict(
+            verdict(states), diagnosis=diagnosis or [], selected_method=selected_method
+        ),
     )
-    if proc is None:
-        return None, None
+    atomic_write_json(REPORT_FILE, report)
+    return report
 
-    pm.register_bootstrap_proc(proc)
-    return proc, socks_url
 
-async def fetch_fresh_configs(wait=True):
+async def fetch_fresh_configs(wait=True, urls=None):
+    async with _fetch_lock:
+        try:
+            data = await cnfg.main(
+                override_urls=urls, path=UNIFIED_CONFIG_FILE, legacy=LEGACY
+            )
+            ok = not data["refresh_failures"]
+            count = len(cnfg.entries(data)) + len(cnfg.entries(data, True))
+        except Exception as exc:
+            logger.warning("Refresh failed (%s)", type(exc).__name__)
+            ok, count = False, 0
+        if config_fetch_result_callback:
+            await config_fetch_result_callback(count, ok)
+        return ok
 
-    global _fetch_task
-    if _fetch_lock.locked():
-        log("A config fetch is already in progress; skipping this cycle.", "WARN")
-        return False
 
-    async def _job():
-        global _direct_fetch_failed
-        async with _fetch_lock:
-            log("Attempting to fetch fresh configs...", "SOL")
-            original_cwd = os.getcwd()
-            bootstrap_proc = None
-            bootstrap_proxy = None
-
-            try:
-                os.chdir(DATA_DIR)
-                if CORE_DIR not in sys.path:
-                    sys.path.insert(0, CORE_DIR)
-
-                try:
-                    import cnfg
-                except SystemExit:
-                    log("cnfg aborted during import (missing/broken dependency).", "ERROR")
-                    log("Fix: python -m pip install cryptography aiohttp aiohttp_socks", "SOL")
-                    _direct_fetch_failed = True
-                    _notify_config_fetch_result(success=False)
-                    return
-
-                if _direct_fetch_failed:
-                    if importlib.util.find_spec("aiohttp_socks") is None:
-                        log("Bootstrap proxy needs the 'aiohttp_socks' package (pip install aiohttp_socks); retrying direct fetch.", "WARN")
-                    else:
-                        log("Previous direct fetch failed. Starting temporary Tor bootstrap proxy...", "WARN")
-                        bootstrap_proc, bootstrap_proxy = await _launch_bootstrap_tor()
-                        if bootstrap_proxy:
-                            log(f"Bootstrap SOCKS proxy ready at {bootstrap_proxy}", "PASS")
-                        else:
-                            log("Bootstrap proxy unavailable; retrying direct fetch.", "WARN")
-
-                saved_cwd = os.getcwd()
-                fetch_ok = False
-                try:
-                    os.chdir(DATA_DIR)
-                    result = await cnfg.main(bootstrap_proxy=bootstrap_proxy)
-                    log("Background config fetch completed successfully.", "PASS")
-                    personal_ok = result.get("_personal_fetch_ok", True) if isinstance(result, dict) else True
-                    _direct_fetch_failed = not personal_ok
-                    fetch_ok = True
-                except SystemExit:
-                    log("Config fetcher exited unexpectedly (SystemExit).", "ERROR")
-                    _direct_fetch_failed = True
-                except Exception as e:
-                    log(f"Background config fetch failed: {e}", "ERROR")
-                    _direct_fetch_failed = True
-                finally:
-                    os.chdir(saved_cwd)
-                    _notify_config_fetch_result(success=fetch_ok)
-
-            except ImportError as e:
-                log(f"Failed to import cnfg module: {e}. Falling back to subprocess.", "WARN")
-                cmd = [sys.executable, os.path.join(CORE_DIR, "cnfg.py")]
-                try:
-                    proc = await asyncio.create_subprocess_exec(
-                        *cmd, 
-                        stdout=asyncio.subprocess.PIPE, 
-                        stderr=asyncio.subprocess.PIPE, 
-                        cwd=DATA_DIR
-                    )
-                    stdout, stderr = await proc.communicate()
-                    if proc.returncode != 0:
-                        err_msg = stderr.decode(errors='ignore')
-                        log(f"cnfg.py subprocess failed: {err_msg}", "ERROR")
-                        _notify_config_fetch_result(success=False)
-                    else:
-                        log("cnfg.py subprocess completed successfully.", "PASS")
-                        _notify_config_fetch_result(success=True)
-                except Exception as e:
-                    log(f"Failed to run cnfg subprocess: {e}", "ERROR")
-            finally:
-                await pm.stop_bootstrap_proc(bootstrap_proc)
-                os.chdir(original_cwd)
-
-    if wait:
-        await _job()
-    else:
-        _fetch_task = asyncio.create_task(_job())
-    return True
-
-async def check_config_latency(parsed_creds):
+async def check_config_latency(parsed):
+    # Only a TCP connect time, never a proxy availability verdict.
+    if parsed["protocol"] in ("hysteria2", "tuic"):
+        return None
+    prefix = get_proto_prefix(parsed["protocol"])
+    start = time.monotonic()
     try:
-        host = parsed_creds.get(f"{parsed_creds['protocol']}_server_ip")
-        port = parsed_creds.get(f"{parsed_creds['protocol']}_port")
-        if not host or not port:
-            return None
-        
-        start = time.time()
-        reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=3)
-        latency = round((time.time() - start) * 1000, 2)
+        _, writer = await asyncio.wait_for(
+            asyncio.open_connection(
+                parsed[prefix + "_server_ip"], parsed[prefix + "_port"]
+            ),
+            3,
+        )
         writer.close()
         await writer.wait_closed()
-        return latency
-    except Exception:
+        return round((time.monotonic() - start) * 1000, 2)
+    except (OSError, asyncio.TimeoutError, KeyError):
         return None
 
-async def execute_bypass_and_connect(creds, dpi_state, runtime_session: RuntimeSession, net_manager: SystemNetworkManager):
-    async with pm.strategy_lock:
-        old_procs = pm.active_procs[:] if pm.active_procs else []
-        old_socks = runtime_session.local_socks_port
-        old_http = runtime_session.local_http_port
 
-        runtime_session.setup_dynamic_ports()
-        
-        async def restore_state_on_failure():
-            await pm.cleanup_child_processes()
-            runtime_session.local_socks_port = old_socks
-            runtime_session.local_http_port = old_http
-            if not DIAGNOSE_ONLY:
-                await net_manager.set_system_proxy(False)
-
-        strategy = get_strategy(
-            creds, 
-            None, 
-            dpi_state, 
-            runtime_session.local_socks_port, 
-            runtime_session.local_http_port, 
-            DATA_DIR, 
-            BINARY_PATHS
+async def preflight(data):
+    names = {
+        k: k
+        for k in (
+            "xray",
+            "hysteria",
+            "tor",
+            "lyrebird",
+            "tuic",
+            "naive",
+            "dnstt-client",
         )
-        if not strategy:
-            log(f"No strategy/binary available for '{creds['protocol']}'. "
-                f"Put the required binary (e.g. xray.exe) in: {BIN_DIR}", "WARN")
-            await restore_state_on_failure()
-            return False
+    }
+    names.update(snowflake="snowflake-client", psiphon="psiphon-tunnel-core")
+    paths = {key: find_binary(name, BIN_DIR) for key, name in names.items()}
+    verified = await SupplyChainManager(APP_DIR).preflight(
+        paths, data.get("binary_sha256", {})
+    )
+    if verified.get("xray"):
+        manager = SupplyChainManager(APP_DIR)
+        for name in ("geosite", "geoip"):
+            path = os.path.join(os.path.dirname(verified["xray"]), name + ".dat")
+            digest = data.get("binary_sha256", {}).get(name) or next(
+                (
+                    asset.get("sha256")
+                    for asset in manager.manifest.get("assets", [])
+                    if asset.get("name") == name
+                ),
+                None,
+            )
+            if (
+                digest
+                and os.path.isfile(path)
+                and await manager.verify_hash(path, digest)
+            ):
+                verified[name] = path
+    BINARY_PATHS.clear()
+    BINARY_PATHS.update(verified)
+    if not verified:
+        log(
+            "No verified proxy binaries available. Check binary_sha256 and BYPSSENG_BIN.",
+            "WARN",
+        )
 
-        config_file, binary_name = await strategy.prepare()
-        if not config_file:
-            log(f"Strategy '{creds['protocol']}' failed to prepare its config file.", "WARN")
-            await restore_state_on_failure()
-            return False
 
-        runtime_session.release_binding_sockets()
+def candidates(data):
+    seen = set()
+    for public in (False, True):
+        if public and data.get("allow_public_feeds") is not True:
+            continue
+        for link in cnfg.entries(data, public):
+            creds = parse_config_link(link)
+            if creds["protocol"] == "unsupported":
+                continue
+            if public and any(v for k, v in creds.items() if k.endswith("_insecure")):
+                continue
+            key = endpoint_key(creds)
+            if key not in seen:
+                seen.add(key)
+                yield creds, "public" if public else "personal"
+    for key, field in (("warp", "warp_data"), ("cloudflare_worker", "worker_data")):
+        if data.get(key):
+            yield {"protocol": key, field: data[key]}, "fallback"
+    if data.get("dnstt"):
+        yield (
+            dict(
+                protocol="dnstt",
+                dnstt_domain=data["dnstt"].get("domain"),
+                dnstt_pubkey=data["dnstt"].get("pubkey"),
+            ),
+            "fallback",
+        )
+    for name in ("tor_proxy", "tor_snowflake", "psiphon"):
+        yield {"protocol": name}, "fallback"
 
-        try:
-            strategy._config_file = config_file
-            commands = strategy.processes()
-            pm.active_procs = []
-            
-            async def tail_logs(stream, prefix):
-                while True:
-                    line = await stream.readline()
-                    if not line:
-                        break
-                    decoded_line = line.decode(errors='ignore').strip()
-                    if any(k in decoded_line.lower() for k in ["error", "warn", "failed"]):
-                        log(f"[{binary_name}] {decoded_line}", "INFO")
 
-            for cmd in commands:
-                proc = await asyncio.create_subprocess_exec(
-                    *cmd, 
-                    stdout=asyncio.subprocess.PIPE, 
-                    stderr=asyncio.subprocess.PIPE, 
-                    cwd=DATA_DIR
+async def execute_bypass_and_connect(
+    creds, states, runtime_session, net_manager, pool=None
+):
+    return await connect(
+        creds, states, runtime_session, net_manager, DATA_DIR, BINARY_PATHS, pool
+    )
+
+
+async def bypass_executor_wrapper(
+    states,
+    diagnosis_result,
+    runtime_session,
+    net_manager,
+    db,
+    adaptive_stats,
+    *,
+    candidate_set=None,
+):
+    async with _selection:
+        if _engine and _engine.manual_ready.is_set():
+            return True, DecisionExplanation(
+                runtime_session.active, {}, ["Manual selection"], 0
+            )
+        data = load_unified_config() if candidate_set is None else {}
+        if (
+            candidate_set is None
+            and not cnfg.entries(data)
+            and not cnfg.entries(data, True)
+            and (data["subscription_urls"] or data.get("allow_public_feeds") is True)
+        ):
+            try:
+                await asyncio.wait_for(fetch_fresh_configs(), 20)
+            except asyncio.TimeoutError:
+                logger.warning("Refresh deadline reached. Keeping cached sources.")
+            data = load_unified_config()
+        if not BINARY_PATHS:
+            states["selection_error"] = "No verified proxy binary"
+            return False, None
+        context = context_key(states)
+        available = []
+        for creds, source_type in (
+            candidates(data) if candidate_set is None else candidate_set
+        ):
+            if creds.get("protocol") == "vless" and creds.get("vless_security") not in (
+                "tls",
+                "reality",
+            ):
+                continue
+            strategy = get_strategy(creds, binary_paths=BINARY_PATHS)
+            if not strategy or any(
+                not BINARY_PATHS.get(k) for k in strategy.dependencies()
+            ):
+                continue
+            if creds["protocol"] == "tor_snowflake" and not (
+                BINARY_PATHS.get("snowflake") or BINARY_PATHS.get("lyrebird")
+            ):
+                continue
+            available.append((creds, source_type))
+        network = states.get("network", "default")
+        now = time.time()
+        signals = planner.features(states)
+        observations = await planner.history(db.conn, network, now)
+        policy = planner.Policy(observations, context, signals, now)
+        alternatives = {}
+        attempts = states["trials"] = []
+        for plan in planner.plans(available, policy, data.get("multi_config", "off")):
+            proto = plan.creds["protocol"]
+            log(f"Attempting strategy: {proto} ({plan.score:.2f})", "INFO")
+            start = time.monotonic()
+            runtime_session.trial_status = "verification"
+            version = runtime_session.generation
+            try:
+                success = await asyncio.wait_for(
+                    execute_bypass_and_connect(
+                        plan.creds, states, runtime_session, net_manager, plan.pool
+                    ),
+                    55 if proto.startswith("tor") else 40,
                 )
-                pm._assign_to_job(proc)
-                pm.active_procs.append(proc)
-                
-                if proc.stdout:
-                    asyncio.create_task(tail_logs(proc.stdout, "STDOUT"))
-                if proc.stderr:
-                    asyncio.create_task(tail_logs(proc.stderr, "STDERR"))
-            
-            wait_time = 3
-            if creds["protocol"] in ["tor_proxy", "tor_snowflake", "psiphon"]:
-                wait_time = 25
-            elif creds["protocol"] == "dnstt":
-                wait_time = 10
-                
-            await asyncio.sleep(wait_time)
-            proxy = f"http://127.0.0.1:{runtime_session.local_http_port}"
-            
-            success = False
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as session:
-                for url in ["https://cp.cloudflare.com/generate_204", "https://www.youtube.com/generate_204"]:
-                    try:
-                        async with session.get(url, proxy=proxy, allow_redirects=False) as resp:
-                            if resp.status in [204, 200]:
-                                log(f"Successfully connected via {creds['protocol'].upper()}!", "PASS")
-                                if not DIAGNOSE_ONLY:
-                                    if not await net_manager.set_system_proxy(True, runtime_session.local_http_port):
-                                        await restore_state_on_failure()
-                                        return False
-                                for p in old_procs:
-                                    if p.returncode is None:
-                                        p.terminate()
-                                success = True
-                                break
-                    except Exception:
-                        continue
-                    
-                if not success:
-                    log(f"Proxy failed to connect or bypass filtering.", "FAIL")
-                    await restore_state_on_failure()
-                    return False
-                return True
-        except Exception as e:
-            log(f"Failed to start {binary_name}: {e}", "ERROR")
-            await restore_state_on_failure()
-            return False
-
-async def bypass_executor_wrapper(states, diagnosis_result, runtime_session, net_manager, db, adaptive_stats):
-    log(f"Executing bypass based on diagnosis: {diagnosis_result.condition}", "SOL")
-    unified_cfg = load_unified_config()
-
-    async def score_all(creds_list):
-        scored = []
-        for c in creds_list:
-            score = await score_strategy(c["protocol"], states, db, adaptive_stats)
-            scored.append((c, score))
-        scored.sort(key=lambda x: x[1].score, reverse=True)
-        return scored
-
-    tier1 = [c for c in (parse_config_link(l) for l in unified_cfg.get("personal_configs", [])) if c["protocol"] != "unsupported"]
-    tier2 = [c for c in (parse_config_link(l) for l in unified_cfg.get("collected_configs", [])) if c["protocol"] != "unsupported"]
-    if unified_cfg.get("cloudflare_worker"):
-        tier2.append({"protocol": "cloudflare_worker", "worker_data": unified_cfg["cloudflare_worker"]})
-
-    tier3 = []
-    if unified_cfg.get("warp"):
-        clean_ips = await scan_clean_cdn_ips(cdn_provider="cloudflare", worker_host="engage.cloudflareclient.com", worker_path="/", count=3)
-        tier3.append({"protocol": "warp", "warp_data": unified_cfg["warp"],
-                       **({"custom_endpoint": f"{clean_ips[0]}:2408"} if clean_ips else {})})
-    if BINARY_PATHS.get("psiphon"):
-        tier3.append({"protocol": "psiphon"})
-    if BINARY_PATHS.get("dnstt-client") and unified_cfg.get("dnstt"):
-        tier3.append({"protocol": "dnstt", "dnstt_domain": unified_cfg["dnstt"].get("domain"), "dnstt_pubkey": unified_cfg["dnstt"].get("pubkey")})
-    tier3.extend([{"protocol": "tor_proxy"}, {"protocol": "tor_snowflake"}])
-
-    ordered_candidates = []
-    for tier in (tier1, tier2, tier3):
-        ordered_candidates.extend(await score_all(tier))
-
-    alternatives, selected_strategy, explanation_evidence = {}, None, []
-    for creds, score in ordered_candidates:
-        if score.score > 0.1 or creds["protocol"] in ["tor_proxy", "tor_snowflake", "psiphon", "dnstt", "warp"]:
-            log(f"Attempting strategy: {creds['protocol']} (Score: {score.score:.2f})", "INFO")
-            success = await execute_bypass_and_connect(creds, states.get('dpi'), runtime_session, net_manager)
+            except asyncio.TimeoutError:
+                success = runtime_session.generation != version
+            duration = round(time.monotonic() - start, 3)
+            attempts.append(
+                dict(
+                    plan=plan.family,
+                    id=plan.key,
+                    source=plan.source,
+                    verified=success,
+                    stage="verified" if success else runtime_session.trial_status,
+                    duration=duration,
+                    score=plan.score,
+                    reasons=plan.reasons,
+                )
+            )
+            if not success and runtime_session.trial_status == "system_proxy":
+                return False, DecisionExplanation(
+                    "system_proxy", alternatives, ["OS proxy transaction failed"]
+                )
             if success:
-                selected_strategy, explanation_evidence = creds["protocol"], score.reasons
-                await db.record_strategy_outcome(creds["protocol"], diagnosis_result.condition, True)
-                break
-            alternatives[creds["protocol"]] = score.score
-            await db.record_strategy_outcome(creds["protocol"], diagnosis_result.condition, False)
+                runtime_session.history_key = (plan.key, context)
+                runtime_session.plan_family = plan.family
+                await db.record_quality(plan.key, context, runtime_session.quality)
+                await timeline.save(
+                    db.conn,
+                    network,
+                    "proxy",
+                    dict(runtime_session.quality, setup_seconds=duration),
+                )
+            await planner.remember(
+                db.conn,
+                network,
+                context,
+                plan.key,
+                plan.family,
+                success,
+                duration,
+                runtime_session.quality
+                if success
+                else getattr(runtime_session, "trial_quality", {}),
+            )
+            base_key = (
+                endpoint_key({k: v for k, v in plan.creds.items() if k != "_profile"})
+                if not plan.pool
+                else plan.key
+            )
+            await db.record_strategy_outcome(base_key, context, success)
+            if success:
+                return True, DecisionExplanation(
+                    proto, alternatives, plan.reasons, plan.score
+                )
+            alternatives[plan.key] = plan.score
+        states["selection_error"] = (
+            "All trials failed" if attempts else "No compatible verified components"
+        )
+        return False, None
 
-    if selected_strategy:
-        generate_network_report(states, f"connected_via_{selected_strategy}", [diagnosis_result.condition], selected_strategy)
-        return True, DecisionExplanation(selected=selected_strategy, alternatives=alternatives, evidence=explanation_evidence)
-    generate_network_report(states, "failed", [diagnosis_result.condition], "failed")
-    return False, None
 
-async def manual_connect(link: str) -> bool:
-    global _runtime_session, _net_manager
-    if not _runtime_session or not _net_manager:
-        log("Engine not ready for manual connect.", "WARN")
+async def manual_connect(link):
+    if not _engine:
         return False
-        
     creds = parse_config_link(link)
     if creds["protocol"] == "unsupported":
-        log("Invalid config link for manual connect.", "WARN")
         return False
-        
-    log(f"Manual connection attempt to {creds['protocol']} server...", "SOL")
-    asyncio.create_task(execute_bypass_and_connect(creds, 'none', _runtime_session, _net_manager))
-    return True
+    async with _selection:
+        session = _engine.runtime_session
+        ctx = context_key(session.states)
+        if creds["protocol"] in ("vless", "vmess", "ss", "cloudflare_worker"):
+            creds = dict(creds, _profile="native")
+        key = endpoint_key(creds)
+        generation = session.generation
+        try:
+            ok = await asyncio.wait_for(
+                execute_bypass_and_connect(
+                    creds, session.states, session, _engine.net_manager
+                ),
+                CONFIG.intervals.connection_budget,
+            )
+        except asyncio.TimeoutError:
+            ok = session.generation != generation
+        await _engine.telemetry_db.record_strategy_outcome(key, ctx, ok)
+        if ok:
+            session.plan_family = None
+            session.history_key = (key, ctx)
+            await _engine.telemetry_db.record_quality(key, ctx, session.quality)
+            _engine.states["quality"] = session.quality
+            _engine.report("connected", session.active)
+            _engine.manual_ready.set()
+        return ok
+
+
+@contextmanager
+def single_instance():
+    os.makedirs(DATA_DIR, mode=0o700, exist_ok=True)
+    with open(os.path.join(DATA_DIR, "engine.lock"), "a+b") as handle:
+        handle.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+@asynccontextmanager
+async def application():
+    global _engine
+    with single_instance():
+        manager = SystemNetworkManager(STATE_FILE)
+        await manager.restore_system_state()
+        session = RuntimeSession()
+        db = TelemetryDB(DB_PATH)
+        background = None
+        try:
+            await db.init()
+            await db.cleanup_old_logs()
+            data = load_unified_config()
+            await preflight(data)
+            stats = AdaptiveStatistics(db)
+
+            async def executor(states, diagnosis):
+                return await bypass_executor_wrapper(
+                    states, diagnosis, session, manager, db, stats
+                )
+
+            _engine = Orchestrator(
+                APP_DIR,
+                executor,
+                db,
+                session,
+                manager,
+                report_callback=generate_network_report,
+            )
+            _engine.calibration_path = os.path.join(DATA_DIR, "calibration.json")
+            if (
+                (cnfg.entries(data) or cnfg.entries(data, True))
+                and (
+                    data["subscription_urls"] or data.get("allow_public_feeds") is True
+                )
+            ) or (data.get("allow_warp_registration") is True and not data.get("warp")):
+                background = asyncio.create_task(fetch_fresh_configs())
+            yield _engine
+        finally:
+            _engine = None
+            if background:
+                background.cancel()
+                await asyncio.gather(background, return_exceptions=True)
+            try:
+                if not await manager.restore_system_proxy():
+                    log("Restore failed. Recovery journal retained.", "ERROR")
+            finally:
+                await pm.cleanup_child_processes()
+                await pm.cleanup_bootstrap_procs()
+                session.release_reserved_ports()
+                if session.workspace:
+                    session.workspace.cleanup()
+                await db.close()
+
+
+async def diagnose_once():
+    engine = Orchestrator(
+        APP_DIR, None, None, report_callback=generate_network_report, diagnose_only=True
+    )
+    engine.calibration_path = os.path.join(DATA_DIR, "calibration.json")
+    await engine.run()
+    print(REPORT_FILE)
+
 
 async def main():
-    global _runtime_session, _net_manager
-    
-    _net_manager = SystemNetworkManager(STATE_FILE)
-    
-    log("Performing startup recovery policy...", "SOL")
-    await _net_manager.restore_system_state()
-    
-    _runtime_session = RuntimeSession()
-    _runtime_session.setup_dynamic_ports()
-    
-    db = TelemetryDB(DB_PATH)
-    await db.init()
-    await db.cleanup_old_logs()
-    adaptive_stats = AdaptiveStatistics(db)
-    
-    async def executor_wrapper(states, diagnosis_result):
-        return await bypass_executor_wrapper(states, diagnosis_result, _runtime_session, _net_manager, db, adaptive_stats)
+    async with application() as engine:
+        await engine.run()
 
-    orchestrator = Orchestrator(
-        app_dir=APP_DIR,
-        bypass_executor=executor_wrapper,
-        telemetry_db=db,
-        runtime_session=_runtime_session,
-        net_manager=_net_manager,
-        report_callback=generate_network_report,
-        fetch_config_callback=fetch_fresh_configs
+
+def cli(dashboard=None):
+    parser = argparse.ArgumentParser(
+        description="Network diagnostics and proxy manager"
     )
-    orchestrator.local_http_port = _runtime_session.local_http_port
+    parser.add_argument(
+        "--diagnose-only",
+        action="store_true",
+        help="Run once and write network_report.json only",
+    )
+    parser.add_argument(
+        "--research", action="store_true", help="Enable diagnostic logging"
+    )
+    parser.add_argument(
+        "--calibrate",
+        metavar="LABELS.jsonl",
+        help="Fit and validate local calibration from independent labels",
+    )
+    parser.add_argument(
+        "--trends",
+        action="store_true",
+        help="Print local trends from the existing database",
+    )
+    parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Check installation offline without editing system settings",
+    )
+    args = parser.parse_args()
+    if sum((args.diagnose_only, bool(args.calibrate), args.trends, args.self_test)) > 1:
+        parser.error("Choose one operation")
+    if args.self_test:
+        from bypsseng.selftest import check_installation
 
-    print(f"{Colors.BOLD}Advanced Adaptive Anti-Censorship Engine Started.{Colors.ENDC}\n")
-    
-    while True:
-        try:
-            await orchestrator.run()
-            break
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            log(f"CRITICAL: Engine crashed unexpectedly: {e}. Restarting in 5 seconds...", "ERROR")
-            logger.exception("Watchdog caught exception")
-            await asyncio.sleep(5)
-            from engine.state_machine import EngineState
-            orchestrator.sm.state = EngineState.RESELECTING
+        asyncio.run(check_installation())
+        return
+    if args.calibrate:
+        print(
+            json.dumps(
+                train_file(args.calibrate, os.path.join(DATA_DIR, "calibration.json")),
+                indent=2,
+            )
+        )
+        return
+    if args.trends:
 
-    await db.close()
-    _runtime_session.release_reserved_ports()
-    await pm.cleanup_child_processes()
-    await pm.cleanup_bootstrap_procs()
-    if not DIAGNOSE_ONLY:
-        await _net_manager.set_system_proxy(False)
+        async def trend_report():
+            import aiosqlite
+
+            async with aiosqlite.connect(
+                Path(DB_PATH).as_uri() + "?mode=ro", uri=True
+            ) as conn:
+                print(json.dumps(await timeline.report(conn), indent=2))
+
+        asyncio.run(trend_report())
+        return
+    if args.research:
+        logging.getLogger("NetAnalyzer").setLevel(logging.DEBUG)
+    try:
+        asyncio.run(diagnose_once() if args.diagnose_only else (dashboard or main)())
+    except KeyboardInterrupt:
+        pass
+
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--diagnose-only", action="store_true", help="Only run tests, output machine-readable report.json")
-    parser.add_argument("--research", action="store_true", help="Enable extensive logging and telemetry")
-    args = parser.parse_args()
-    if args.diagnose_only:
-        DIAGNOSE_ONLY = True
-
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-    try:
-        loop.run_until_complete(main())
-    except KeyboardInterrupt:
-        log("Shutting down gracefully...", "INFO")
-    finally:
-        pending = asyncio.all_tasks(loop=loop)
-        for task in pending:
-            task.cancel()
-        if pending:
-            loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
-        loop.close()
-        log("Shutdown complete.", "INFO")
+    cli()

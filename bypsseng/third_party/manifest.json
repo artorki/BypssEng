@@ -1,22 +1,26 @@
 {
-    "version": "3.0.0",
-    "last_updated": "2026-08-22T00:00:00Z",
+    "version": "3.2.0",
+    "last_updated": "2026-12-24T10:48:32Z",
     "assets": [
         {
             "name": "geoip",
             "filename": "geoip.dat",
-            "source_url": "PLACEHOLDER_URL_FOR_geoip",
-            "sha256": "744c97b74c52bae2ac8664fef6ac481d7765cb8432a0df54f0368a88b9b4a354",
+            "source_url": null,
+            "sha256": "0e5380f9386523be10408024796895cf020c723f5983beb16776ea6db697ed6a",
             "target_dir": "bin",
-            "version": "latest"
+            "version": "v26.12.22",
+            "archive": "https://github.com/XTLS/Xray-core/releases/download/v26.12.22/Xray-windows-64.zip",
+            "archive_sha256": "911102b2e68f91e38c44a54081657c25c586a1f4119a809b68e24c2e382a369d"
         },
         {
             "name": "geosite",
             "filename": "geosite.dat",
-            "source_url": "PLACEHOLDER_URL_FOR_geosite",
-            "sha256": "adf92de0cfc70e458b399f04c5f912bf42d115ed7e37281b30e2f1c68605e4e9",
+            "source_url": null,
+            "sha256": "4abb2103fb786456108124e82271ea99ca6f9dd109937f33e7181da614f295ba",
             "target_dir": "bin",
-            "version": "latest"
+            "version": "v26.12.22",
+            "archive": "https://github.com/XTLS/Xray-core/releases/download/v26.12.22/Xray-windows-64.zip",
+            "archive_sha256": "911102b2e68f91e38c44a54081657c25c586a1f4119a809b68e24c2e382a369d"
         },
         {
             "name": "h",
@@ -85,10 +89,12 @@
         {
             "name": "xray",
             "filename": "xray.exe",
-            "source_url": "PLACEHOLDER_URL_FOR_xray",
-            "sha256": "15c2d007954ac53ba69b80ec91242786b3c0b71d52649165b4ca1d5cc96ef8f1",
+            "source_url": null,
+            "sha256": "ae822a90c80378365c4656b6606b3f226d36aa7cd4c1255c37fb8f031fcab3eb",
             "target_dir": "bin",
-            "version": "latest"
+            "version": "v26.12.22",
+            "archive": "https://github.com/XTLS/Xray-core/releases/download/v26.12.22/Xray-windows-64.zip",
+            "archive_sha256": "911102b2e68f91e38c44a54081657c25c586a1f4119a809b68e24c2e382a369d"
         },
         {
             "name": "psiphon_config",
@@ -106,5 +112,6 @@
             "target_dir": "Data",
             "version": "latest"
         }
-    ]
+    ],
+    "xray_license_sha256": "1f256ecad192880510e84ad60474eab7589218784b9a50bc7ceee34c2b91f1d5"
 }

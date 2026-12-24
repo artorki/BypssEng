@@ -1,19 +1,19 @@
 from dataclasses import dataclass, field
-from typing import List, Dict, Optional, Any
+from typing import Any, Dict, List, Optional
 
 
 @dataclass
 class DiagnosisResult:
-
     condition: str
     confidence: float
     evidence: List[str]
     severity: str
+    samples: dict = field(default_factory=dict)
+    control: Optional[str] = None
 
 
 @dataclass
 class StrategyScore:
-
     strategy: str
     score: float
     reasons: List[str]
@@ -21,15 +21,14 @@ class StrategyScore:
 
 @dataclass
 class DecisionExplanation:
-
     selected: str
     alternatives: Dict[str, float]
     evidence: List[str]
+    score: float = 0.0
 
 
 @dataclass
 class Endpoint:
-
     host: str
     port: int
     protocol: str
@@ -44,7 +43,6 @@ class Endpoint:
 
 @dataclass
 class DecisionContext:
-
     network_condition: str
     confidence: float
     historical_stats: Dict[str, Any]
@@ -56,7 +54,6 @@ class DecisionContext:
 
 @dataclass
 class Decision:
-
     selected_strategy: str
     ranked_candidates: List[StrategyScore]
     confidence: float

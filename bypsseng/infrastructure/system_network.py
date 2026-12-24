@@ -1,14 +1,14 @@
-import os
-import json
-import platform
-import ctypes
-import shutil
-import re
-import ipaddress
-import logging
 import asyncio
+import ctypes
+import ipaddress
+import json
+import logging
+import os
+import platform
+import re
+import shutil
 import subprocess
-from typing import Optional, List, Dict
+from typing import List
 
 logger = logging.getLogger("NetAnalyzer")
 
@@ -23,26 +23,22 @@ class SystemNetworkManager:
             try:
                 with open(self.state_file, "r") as f:
                     return json.load(f)
-            except Exception:
-                return {}
+            except Exception as exc:
+                raise RuntimeError("Unreadable recovery journal") from exc
         return {}
 
-    def save_state(self, state: dict):
-        tmp_path = self.state_file + ".tmp"
-        try:
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(state, f, indent=4)
-            os.replace(tmp_path, self.state_file)
-        except Exception as e:
-            logger.error(f"Failed to write state file: {e}")
+    def save_state(self, state):
+        from bypsseng.core.utils import atomic_write_json
+
+        atomic_write_json(self.state_file, state)
+        if self.load_state() != state:
+            raise IOError("Recovery journal verification failed")
 
     async def restore_system_state(self):
-
-        state = self.load_state()
-        if state.get("proxy_backed_up"):
-            await self.restore_system_proxy()
-        if state.get("dns_changed"):
-            await self.restore_system_dns()
+        if not await self.restore_system_proxy():
+            raise RuntimeError("Proxy recovery failed. Saved settings retained.")
+        if self.load_state().get("dns_changed") and not await self.restore_system_dns():
+            raise RuntimeError("DNS recovery failed")
 
     async def get_default_interface(self) -> str:
         if self.system == "windows":
@@ -56,37 +52,17 @@ class SystemNetworkManager:
             stdout, _ = await proc.communicate()
             return stdout.decode().strip().split("\n")[0].strip()
         elif self.system == "darwin":
-            try:
-                route_proc = await asyncio.create_subprocess_exec(
-                    "route",
-                    "-n",
-                    "get",
-                    "default",
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                )
-                stdout, _ = await route_proc.communicate()
-                output = stdout.decode()
-                iface = "en0"
-                if "interface:" in output:
-                    iface = output.split("interface:")[1].split()[0]
-                svc_proc = await asyncio.create_subprocess_exec(
-                    "networksetup",
-                    "-listallhardwareports",
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                )
-                stdout, _ = await svc_proc.communicate()
-                lines = stdout.decode().splitlines()
-                current_hw = None
-                for line in lines:
-                    if "Hardware Port:" in line:
-                        current_hw = line.replace("Hardware Port: ", "").strip()
-                    elif "Device: " + iface in line:
-                        return current_hw
-                return "Wi-Fi"
-            except Exception:
-                return "Wi-Fi"
+            route = await self._command("route", "-n", "get", "default")
+            iface = route.split("interface:", 1)[1].split()[0]
+            services = await self._command("networksetup", "-listnetworkserviceorder")
+            current = None
+            for line in services.splitlines():
+                entry = re.match(r"^\(\d+\) (.+)$", line.strip())
+                if entry:
+                    current = entry.group(1)
+                elif current and f"Device: {iface})" in line:
+                    return current
+            raise RuntimeError("No matching macOS network service")
         else:
             proc = await asyncio.create_subprocess_exec(
                 "ip",
@@ -142,7 +118,7 @@ class SystemNetworkManager:
                     )
                     stdout, _ = await p1.communicate()
                     v4_out = stdout.decode()
-                except:
+                except Exception:
                     pass
                 try:
                     p2 = await asyncio.create_subprocess_exec(
@@ -157,7 +133,7 @@ class SystemNetworkManager:
                     )
                     stdout, _ = await p2.communicate()
                     v6_out = stdout.decode()
-                except:
+                except Exception:
                     pass
                 return json.dumps(
                     {
@@ -362,317 +338,197 @@ class SystemNetworkManager:
             logger.error(f"Set DNS error: {e}")
             return False
 
-    async def get_current_proxy(self) -> dict:
+    async def _command(self, *args):
+        proc = await asyncio.create_subprocess_exec(
+            *args, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
         try:
-            if self.system == "windows":
-                import winreg
+            out, _ = await asyncio.wait_for(proc.communicate(), 10)
+        except BaseException:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+            raise
+        if proc.returncode:
+            raise OSError(f"{args[0]} failed ({proc.returncode})")
+        return out.decode().strip()
 
-                key = winreg.OpenKey(
-                    winreg.HKEY_CURRENT_USER,
-                    r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
-                    0,
-                    winreg.KEY_READ,
-                )
-                enable, _ = winreg.QueryValueEx(key, "ProxyEnable")
-                server = ""
-                override = ""
-                try:
-                    server, _ = winreg.QueryValueEx(key, "ProxyServer")
-                except:
-                    pass
-                try:
-                    override, _ = winreg.QueryValueEx(key, "ProxyOverride")
-                except:
-                    pass
-                winreg.CloseKey(key)
-                return {
-                    "valid": True,
-                    "enabled": bool(enable),
-                    "server": server,
-                    "override": override,
-                }
-            elif self.system == "darwin":
-                interface = await self.get_default_interface()
-                proc = await asyncio.create_subprocess_exec(
-                    "networksetup",
-                    "-getwebproxy",
-                    interface,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                )
-                stdout, _ = await proc.communicate()
-                out = stdout.decode()
-                enabled = "Enabled: Yes" in out
-                server = re.search(r"Server: (\S+)", out)
-                port = re.search(r"Port: (\d+)", out)
-                sproc = await asyncio.create_subprocess_exec(
-                    "networksetup",
-                    "-getsecurewebproxy",
-                    interface,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                )
-                sout, _ = await sproc.communicate()
-                sout_str = sout.decode()
-                s_enabled = "Enabled: Yes" in sout_str
-                s_server = re.search(r"Server: (\S+)", sout_str)
-                s_port = re.search(r"Port: (\d+)", sout_str)
-                return {
-                    "valid": True,
-                    "web_enabled": enabled,
-                    "secure_enabled": s_enabled,
-                    "server": (
-                        f"{server.group(1)}:{port.group(1)}" if server and port else ""
-                    ),
-                    "secure_server": (
-                        f"{s_server.group(1)}:{s_port.group(1)}"
-                        if s_server and s_port
-                        else ""
-                    ),
-                }
-            else:
-                if not shutil.which("gsettings"):
-                    return {"valid": False, "enabled": False, "server": ""}
-                mode_proc = await asyncio.create_subprocess_exec(
-                    "gsettings",
-                    "get",
-                    "org.gnome.system.proxy",
-                    "mode",
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                )
-                stdout, _ = await mode_proc.communicate()
-                mode = stdout.decode().strip().strip("'")
-                if mode == "manual":
-                    host_proc = await asyncio.create_subprocess_exec(
-                        "gsettings",
-                        "get",
-                        "org.gnome.system.proxy.http",
-                        "host",
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                    )
-                    host, _ = await host_proc.communicate()
-                    port_proc = await asyncio.create_subprocess_exec(
-                        "gsettings",
-                        "get",
-                        "org.gnome.system.proxy.http",
-                        "port",
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                    )
-                    port, _ = await port_proc.communicate()
-                    http_host = host.decode().strip().strip("'")
-                    return {
-                        "valid": True,
-                        "enabled": True,
-                        "server": (
-                            f"{http_host}:{port.decode().strip().strip(chr(39))}"
-                            if http_host
-                            else ""
-                        ),
-                    }
-                return {"valid": True, "enabled": False, "server": ""}
-        except Exception:
-            return {"valid": False, "enabled": False, "server": ""}
+    _registry = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+    _gnome = "org.gnome.system.proxy"
 
-    async def restore_system_proxy(self) -> bool:
+    async def _snapshot(self, interface=None):
+        if self.system == "windows":
+            import winreg
+
+            values = {}
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, self._registry) as key:
+                for name in ("ProxyServer", "ProxyOverride", "ProxyEnable"):
+                    try:
+                        values[name] = list(winreg.QueryValueEx(key, name))
+                    except FileNotFoundError:
+                        values[name] = None
+            return values
+        if self.system == "darwin":
+            service = interface or await self.get_default_interface()
+            values = {"interface": service}
+            for kind in ("web", "secureweb"):
+                result = await self._command(
+                    "networksetup", f"-get{kind}proxy", service
+                )
+                fields = dict(
+                    line.split(":", 1) for line in result.splitlines() if ":" in line
+                )
+                if fields.get("Authenticated Proxy Enabled", "0").strip() not in (
+                    "0",
+                    "No",
+                ):
+                    raise ValueError("Authenticated proxy cannot be restored safely")
+                values[kind] = [
+                    fields["Enabled"].strip(),
+                    fields["Server"].strip(),
+                    fields["Port"].strip(),
+                ]
+            return values
+        values = {}
+        for suffix, name in (
+            (".http", "host"),
+            (".http", "port"),
+            (".https", "host"),
+            (".https", "port"),
+            ("", "mode"),
+        ):
+            values[suffix + "/" + name] = await self._command(
+                "gsettings", "get", self._gnome + suffix, name
+            )
+        return values
+
+    def _desired(self, current, port):
+        if self.system == "windows":
+            import winreg
+
+            return {
+                "ProxyServer": [f"127.0.0.1:{port}", winreg.REG_SZ],
+                "ProxyOverride": ["localhost;127.0.0.1;<local>", winreg.REG_SZ],
+                "ProxyEnable": [1, winreg.REG_DWORD],
+            }
+        if self.system == "darwin":
+            setting = ["Yes", "127.0.0.1", str(port)]
+            return {
+                "interface": current["interface"],
+                "web": setting,
+                "secureweb": setting,
+            }
+        return {
+            k: (
+                "'manual'"
+                if k == "/mode"
+                else "'127.0.0.1'"
+                if k.endswith("host")
+                else str(port)
+            )
+            for k in current
+        }
+
+    async def _apply(self, target):
+        if self.system == "windows":
+            import winreg
+
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER, self._registry, 0, winreg.KEY_SET_VALUE
+            ) as key:
+                for name in ("ProxyServer", "ProxyOverride", "ProxyEnable"):
+                    if target[name] is None:
+                        try:
+                            winreg.DeleteValue(key, name)
+                        except FileNotFoundError:
+                            pass
+                    else:
+                        value, kind = target[name]
+                        winreg.SetValueEx(key, name, 0, kind, value)
+            for flag in (39, 37):
+                if not ctypes.windll.Wininet.InternetSetOptionW(0, flag, 0, 0):
+                    raise OSError("WinINet refresh failed")
+        elif self.system == "darwin":
+            for kind in ("web", "secureweb"):
+                enabled, host, port = target[kind]
+                service = target["interface"]
+                await self._command(
+                    "networksetup", f"-set{kind}proxy", service, host, port
+                )
+                if enabled != "Yes":
+                    await self._command(
+                        "networksetup", f"-set{kind}proxystate", service, "off"
+                    )
+        else:
+            for field, value in target.items():
+                suffix, name = field.split("/")
+                await self._command(
+                    "gsettings", "set", self._gnome + suffix, name, value
+                )
+        if await self._snapshot(target.get("interface")) != target:
+            raise OSError("Proxy settings did not persist")
+
+    async def get_current_proxy(self):
+        return await self._snapshot()
+
+    async def restore_system_proxy(self):
         state = self.load_state()
         if not state.get("proxy_backed_up"):
             return True
-        original = state.get("original_proxy", {})
-        if not original.get("valid"):
-            return False
-
         try:
-            if self.system == "windows":
-                import winreg
-
-                key = winreg.OpenKey(
-                    winreg.HKEY_CURRENT_USER,
-                    r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
-                    0,
-                    winreg.KEY_ALL_ACCESS,
-                )
-                if original.get("enabled"):
-                    winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 1)
-                else:
-                    winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 0)
-                if original.get("server"):
-                    winreg.SetValueEx(
-                        key, "ProxyServer", 0, winreg.REG_SZ, original["server"]
-                    )
-                winreg.CloseKey(key)
-                ctypes.windll.Wininet.InternetSetOptionW(0, 39, 0, 0)
-                ctypes.windll.Wininet.InternetSetOptionW(0, 37, 0, 0)
-            elif self.system == "darwin":
-                interface = await self.get_default_interface()
-                if original.get("web_enabled") and original.get("server"):
-                    host, port = original["server"].rsplit(":", 1)
-                    host = host.strip("[]")
-                    p = await asyncio.create_subprocess_exec(
-                        "networksetup",
-                        "-setwebproxy",
-                        interface,
-                        host,
-                        port,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
-                    await p.communicate()
-                else:
-                    p = await asyncio.create_subprocess_exec(
-                        "networksetup",
-                        "-setwebproxystate",
-                        interface,
-                        "off",
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
-                    await p.communicate()
-            else:
-                if not shutil.which("gsettings"):
-                    return False
-                cmds = (
-                    [["gsettings", "set", "org.gnome.system.proxy", "mode", "none"]]
-                    if not original.get("enabled")
-                    else [
-                        ["gsettings", "set", "org.gnome.system.proxy", "mode", "manual"]
-                    ]
-                )
-                for cmd in cmds:
-                    p = await asyncio.create_subprocess_exec(
-                        *cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-                    )
-                    await p.communicate()
-            state["proxy_backed_up"] = False
-            state["proxy_enabled"] = original.get("enabled", False)
-            state.pop("original_proxy", None)
-            self.save_state(state)
-            logger.info("System proxy restored to original settings.")
-            return True
-        except Exception as e:
-            logger.error(f"Proxy restore error: {e}")
-            return False
-
-    async def set_system_proxy(self, enable: bool, port: int = None) -> bool:
-
-        try:
-            if self.system == "windows":
-                import winreg
-
-                key = winreg.OpenKey(
-                    winreg.HKEY_CURRENT_USER,
-                    r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
-                    0,
-                    winreg.KEY_ALL_ACCESS,
-                )
-                if enable:
-                    if not port:
-                        raise ValueError("Port is required when enabling proxy")
-                    winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 1)
-                    winreg.SetValueEx(
-                        key, "ProxyServer", 0, winreg.REG_SZ, f"127.0.0.1:{port}"
-                    )
-                    winreg.SetValueEx(
-                        key,
-                        "ProxyOverride",
-                        0,
-                        winreg.REG_SZ,
-                        "localhost;127.0.0.1;<local>",
-                    )
-                else:
-                    winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, 0)
-                winreg.CloseKey(key)
-                ctypes.windll.Wininet.InternetSetOptionW(0, 39, 0, 0)
-                ctypes.windll.Wininet.InternetSetOptionW(0, 37, 0, 0)
-            elif self.system == "darwin":
-                interface = await self.get_default_interface()
-                if enable:
-                    if not port:
-                        raise ValueError("Port is required")
-                    p1 = await asyncio.create_subprocess_exec(
-                        "networksetup",
-                        "-setwebproxy",
-                        interface,
-                        "127.0.0.1",
-                        str(port),
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                    )
-                    await p1.communicate()
-                    p2 = await asyncio.create_subprocess_exec(
-                        "networksetup",
-                        "-setsecurewebproxy",
-                        interface,
-                        "127.0.0.1",
-                        str(port),
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                    )
-                    await p2.communicate()
-                else:
-                    p1 = await asyncio.create_subprocess_exec(
-                        "networksetup",
-                        "-setwebproxystate",
-                        interface,
-                        "off",
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                    )
-                    await p1.communicate()
-                    p2 = await asyncio.create_subprocess_exec(
-                        "networksetup",
-                        "-setsecurewebproxystate",
-                        interface,
-                        "off",
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                    )
-                    await p2.communicate()
-            else:
-                if not shutil.which("gsettings"):
-                    return False
-                if enable:
-                    if not port:
-                        raise ValueError("Port is required")
-                    cmds = [
-                        [
-                            "gsettings",
-                            "set",
-                            "org.gnome.system.proxy",
-                            "mode",
-                            "manual",
-                        ],
-                        [
-                            "gsettings",
-                            "set",
-                            "org.gnome.system.proxy.http",
-                            "host",
-                            "127.0.0.1",
-                        ],
-                        [
-                            "gsettings",
-                            "set",
-                            "org.gnome.system.proxy.http",
-                            "port",
-                            str(port),
-                        ],
-                    ]
-                else:
-                    cmds = [
-                        ["gsettings", "set", "org.gnome.system.proxy", "mode", "none"]
-                    ]
-                for cmd in cmds:
-                    p = await asyncio.create_subprocess_exec(
-                        *cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE
-                    )
-                    await p.communicate()
-
-            state = self.load_state()
-            state["proxy_enabled"] = enable
+            original = state["original_proxy"]
+            current = await self._snapshot(original.get("interface"))
+            owned = [original, state["managed_proxy"], state.get("previous_proxy", {})]
+            # Leave external edits untouched, including changes made during a crash.
+            restored = {
+                k: original[k]
+                if any(k in snapshot and value == snapshot[k] for snapshot in owned)
+                else value
+                for k, value in current.items()
+            }
+            if restored != current:
+                await self._apply(restored)
+            for k in (
+                "original_proxy",
+                "managed_proxy",
+                "previous_proxy",
+                "proxy_backed_up",
+                "proxy_enabled",
+            ):
+                state.pop(k, None)
             self.save_state(state)
             return True
-        except Exception as e:
-            logger.error(f"Set proxy error: {e}")
+        except Exception:
+            logger.exception("Proxy recovery failed")
+            return False
+
+    async def set_system_proxy(self, enable, port=None):
+        if not enable:
+            return await self.restore_system_proxy()
+        if not isinstance(port, int) or not 0 < port <= 65535:
+            return False
+        before = self.load_state()
+        try:
+            current = await self._snapshot()
+            if before.get("proxy_backed_up") and current != before.get("managed_proxy"):
+                return False
+            target = self._desired(current, port)
+            journal = dict(
+                before,
+                proxy_backed_up=True,
+                proxy_enabled=True,
+                original_proxy=before.get("original_proxy", current),
+                managed_proxy=target,
+                previous_proxy=current,
+            )
+            self.save_state(journal)
+            try:
+                await self._apply(target)
+            except BaseException:
+                await self._apply(current)
+                self.save_state(before)
+                raise
+            return True
+        except Exception:
+            logger.exception("Could not change system proxy")
             return False

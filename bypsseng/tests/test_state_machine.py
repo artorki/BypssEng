@@ -1,5 +1,5 @@
 import pytest
-from engine.state_machine import StateMachine, EngineState
+from bypsseng.engine.state_machine import StateMachine, EngineState
 
 
 def test_initial_state():

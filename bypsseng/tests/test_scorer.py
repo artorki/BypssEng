@@ -1,6 +1,6 @@
 import pytest
 from unittest.mock import AsyncMock
-from decision.scorer import score_strategy
+from bypsseng.decision.scorer import score_strategy
 from bypsseng.domain.models import StrategyScore
 
 

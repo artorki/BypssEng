@@ -1,15 +1,15 @@
 import asyncio
-import socket
-import random
-import string
 import ipaddress
-import re
-import time
 import logging
-from core.logger import log
-from config.models import CONFIG
+import random
+import re
+import socket
+import string
+import time
+
+from bypsseng.config.models import CONFIG
+from bypsseng.core.logger import log
 from bypsseng.domain.models import DiagnosisResult
-from bypsseng.domain.conditions import NetworkCondition
 
 logger = logging.getLogger("NetAnalyzer")
 
@@ -60,11 +60,11 @@ async def send_dns_query(ip, domain):
     start_time = time.time()
     try:
         await loop.sock_sendto(sock, packet, (ip, 53))
-        data, _ = await asyncio.wait_for(
+        data, peer = await asyncio.wait_for(
             loop.sock_recvfrom(sock, 1024), timeout=CONFIG.intervals.dns_timeout
         )
         latency = round((time.time() - start_time) * 1000, 2)
-        if len(data) < 12:
+        if len(data) < 12 or peer != (ip, 53):
             return None
         flags = int.from_bytes(data[2:4], "big")
         if not (flags & 0x8000):
@@ -119,7 +119,7 @@ async def scan_fastest_dns():
     return ["1.1.1.1", "8.8.8.8"]
 
 
-async def test_doh_resolution():
+async def test_doh_resolution(domain="example.com"):
     import aiohttp
 
     log("  -> Testing DoH (DNS over HTTPS)...", "INFO")
@@ -131,7 +131,7 @@ async def test_doh_resolution():
                 b"".join(
                     [
                         len(part).to_bytes(1, "big") + part.encode()
-                        for part in "example.com".split(".")
+                        for part in domain.split(".")
                     ]
                 )
                 + b"\x00"
@@ -163,6 +163,8 @@ async def test_doh_resolution():
                             ancount = int.from_bytes(data[6:8], "big")
                             if resp_txid == txid and rcode == 0 and ancount > 0:
                                 results.append("ok")
+                            elif resp_txid == txid and rcode == 3:
+                                results.append("nxdomain")
                             else:
                                 results.append("unknown")
                         else:
@@ -177,6 +179,8 @@ async def test_doh_resolution():
 
     if not results:
         return "unknown"
+    if "nxdomain" in results:
+        return "unknown" if "ok" in results else "nxdomain"
     if "ok" in results:
         return "ok"
     if all(r == "dropped" for r in results):
@@ -212,106 +216,61 @@ async def resolve_via_doh(domain):
 
 
 async def test_dns_layer():
-
-    log("Phase 2: Checking DNS Layer (Hijack Detection via Local vs DoH)...", "HEADER")
-
     loop = asyncio.get_running_loop()
-    system_dns_ok = False
-    try:
-        await loop.getaddrinfo("www.google.com", 443)
-        system_dns_ok = True
-    except Exception:
-        system_dns_ok = False
+    name = "example.com"
+    control = "".join(random.choices(string.ascii_lowercase, k=12)) + ".invalid"
 
-    if not system_dns_ok:
-        log("  -> System DNS cannot resolve www.google.com!", "WARN")
+    async def lookup(domain):
+        try:
+            return "ok" if await loop.getaddrinfo(domain, 443) else "empty"
+        except socket.gaierror as exc:
+            return "nxdomain" if exc.errno == socket.EAI_NONAME else "error"
+        except OSError:
+            return "error"
 
-    dns_ip = random.choice(CONFIG.targets.external_ips)
-
-    res = await send_dns_query(dns_ip, "example.com")
-    udp_latency = res.get("latency") if res else None
-
-    if res is None:
-        udp_status = "dropped"
-    elif res.get("txid") != res.get("expected_txid"):
-        udp_status = "unknown"
-    elif res["rcode"] != 0 and res["ancount"] == 0:
-        udp_status = "unknown"
-    else:
-        udp_status = "ok"
-
-    doh_res = await test_doh_resolution()
-    local_res_ips = None
-
-    rand_domain = "".join(random.choices(string.ascii_lowercase, k=10)) + ".com"
-    try:
-        local_res_ips = await loop.getaddrinfo(rand_domain, None)
-    except socket.gaierror:
-        pass
-    except Exception as e:
-        logger.error(f"Unexpected DNS resolution error: {e}")
-
+    system = await lookup(name)
+    negative = await lookup(control)
+    responses = await asyncio.gather(
+        *(send_dns_query(ip, name) for ip in CONFIG.targets.external_ips)
+    )
+    doh = await test_doh_resolution()
+    comparison = await test_doh_resolution(control) if negative == "ok" else "untested"
+    samples = {
+        "system": dict(target=name, status=system, ok=system == "ok"),
+        "doh": dict(target=name, status=doh, ok=doh == "ok"),
+        "negative": dict(target=control, status=negative, ok=negative == "nxdomain"),
+    }
+    for ip, r in zip(CONFIG.targets.external_ips, responses):
+        valid = bool(
+            r and r["txid"] == r["expected_txid"] and r["rcode"] == 0 and r["ancount"]
+        )
+        samples[ip] = dict(
+            target=name,
+            ok=valid,
+            latency=r.get("latency") if r else None,
+            status="ok" if valid else "invalid" if r else "no_response",
+        )
+    udp = any(samples[ip]["ok"] for ip in CONFIG.targets.external_ips)
     evidence = [
-        f"udp_latency={udp_latency}ms" if udp_latency else "udp_latency=timeout",
-        f"doh_res={doh_res}",
+        f"system={system}",
+        f"doh={doh}",
+        f"negative={negative}",
+        f"control={comparison}",
     ]
 
-    if local_res_ips:
-        public_found = False
-        for fam, _, _, _, sockaddr in local_res_ips:
-            ip = sockaddr[0]
-            if (
-                ip.startswith("10.")
-                or ip.startswith("172.")
-                or ip.startswith("192.168.")
-                or ip == "127.0.0.1"
-            ):
-                continue
-            public_found = True
-        if public_found:
-            return DiagnosisResult(
-                condition=NetworkCondition.DNS_HIJACKED.value,
-                confidence=0.95,
-                evidence=evidence + ["public_ip_returned_for_random_domain"],
-                severity="high",
-            )
-
-    if not system_dns_ok:
-        if udp_status == "ok" or doh_res == "ok":
-            log("  -> System DNS broken but direct DNS works. Needs fix.", "WARN")
-            return DiagnosisResult(
-                condition=NetworkCondition.DNS_SYSTEM_BROKEN.value,
-                confidence=0.80,
-                evidence=evidence + ["system_dns_failed", "alternate_dns_ok"],
-                severity="medium",
-            )
-
-    if udp_status == "dropped" and doh_res == "ok":
+    def result(label, confidence, severity, *extra):
         return DiagnosisResult(
-            condition=NetworkCondition.UDP_DNS_BLOCKED.value,
-            confidence=0.85,
-            evidence=evidence + ["udp_dns_dropped", "doh_reachable"],
-            severity="medium",
-        )
-    if udp_status == "dropped" and doh_res == "dropped":
-        return DiagnosisResult(
-            condition=NetworkCondition.DNS_DROPPED.value,
-            confidence=0.90,
-            evidence=evidence + ["udp_dropped", "doh_dropped"],
-            severity="high",
+            label, confidence, evidence + list(extra), severity, samples, comparison
         )
 
-    if udp_status == "unknown" or doh_res == "unknown":
-        return DiagnosisResult(
-            condition=NetworkCondition.DNS_UNKNOWN.value,
-            confidence=0.5,
-            evidence=evidence + ["conflicting_observations"],
-            severity="low",
-        )
-
-    return DiagnosisResult(
-        condition=NetworkCondition.DNS_OK.value,
-        confidence=1.0,
-        evidence=evidence,
-        severity="none",
-    )
+    if negative == "ok" and comparison == "nxdomain":
+        return result("dns_divergence", 0.85, "high", "unexpected_local_answer")
+    if system != "ok" and (udp or doh == "ok"):
+        return result("dns_system_broken", 0.8, "medium")
+    if not any(responses) and doh == "ok":
+        return result("udp_dns_unreachable", 0.75, "medium")
+    if not any(responses) and doh == "dropped" and system != "ok":
+        return result("dns_unreachable", 0.8, "high")
+    if not udp or doh != "ok" or negative != "nxdomain":
+        return result("dns_unknown", 0, "unknown", "conflicting_observations")
+    return result("dns_ok", 0.9, "none")

@@ -1,6 +1,6 @@
 import os
-from strategies.base import Strategy
-from core.utils import atomic_write_json
+from bypsseng.strategies.base import Strategy
+from bypsseng.core.utils import atomic_write_json
 from typing import List
 import logging
 
@@ -26,7 +26,8 @@ class DnsttStrategy(Strategy):
             logger.error("DNSTT: Missing domain or pubkey in credentials.")
             return None, None
 
-        self.local_dntt_port = self.local_socks_port + 1000
+        if not self.local_dntt_port:
+            return None, None
 
         config = {
             "log": {"loglevel": "warning"},

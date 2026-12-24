@@ -1,6 +1,7 @@
-from pydantic import BaseModel, Field, field_validator
-from typing import List, Tuple
 import logging
+from typing import List, Tuple
+
+from pydantic import BaseModel, Field, field_validator
 
 logger = logging.getLogger("NetAnalyzer")
 
@@ -8,8 +9,9 @@ logger = logging.getLogger("NetAnalyzer")
 class IntervalsConfig(BaseModel):
     test_loop: int = Field(
         default=120,
-        description="Interval between full diagnosis cycles when network is stable.",
+        description="Interval between lightweight health checks on a stable network.",
     )
+    full_check_interval: int = Field(default=1800, gt=0)
     blackout_loop: int = Field(
         default=300,
         description="Interval between tests when network is completely blacked out.",
@@ -19,6 +21,7 @@ class IntervalsConfig(BaseModel):
     http_timeout: int = Field(
         default=10, description="Timeout for general HTTP requests."
     )
+    connection_budget: int = Field(default=120, gt=0)
     global_test_timeout: int = Field(
         default=45, description="Maximum time allowed for a full diagnosis phase."
     )
@@ -50,8 +53,8 @@ class TargetsConfig(BaseModel):
     ]
     international_speed_urls: List[str] = [
         "https://speed.cloudflare.com/__down?bytes=5000000",
-        "https://speed.hetzner.de/5MB.bin",
         "https://cachefly.cachefly.net/5mb.test",
+        "https://speed.hetzner.de/5MB.bin",
     ]
     doh_endpoints: List[str] = [
         "https://1.1.1.1/dns-query",
@@ -76,6 +79,8 @@ class TargetsConfig(BaseModel):
 
 
 class ThresholdsConfig(BaseModel):
+    proxy_p95_ms: int = Field(default=3000, gt=0)
+    monitor_failures: int = Field(default=2, ge=1)
     speed_kbps_severe: int = Field(
         default=20, description="Threshold for severely throttled speed."
     )

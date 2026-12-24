@@ -1,11 +1,11 @@
 import asyncio
-import re
-import platform
-import time
 import logging
-from core.logger import log
-from config.models import CONFIG
-from bypsseng.domain.models import DiagnosisResult
+import platform
+import re
+import time
+
+from bypsseng.config.models import CONFIG
+from bypsseng.core.logger import log
 from bypsseng.domain.conditions import NetworkCondition
 
 logger = logging.getLogger("NetAnalyzer")
@@ -23,7 +23,12 @@ async def test_icmp(ip: str) -> bool:
         proc = await asyncio.create_subprocess_exec(
             *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
         )
-        await asyncio.wait_for(proc.communicate(), timeout=3)
+        try:
+            await asyncio.wait_for(proc.communicate(), timeout=3)
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
         return proc.returncode == 0
     except Exception as e:
         logger.debug(f"ICMP error: {e}")
@@ -56,12 +61,12 @@ async def get_icmp_latency(ip: str) -> float:
 
 async def test_tcp_ping(ip: str, port: int = 443) -> tuple:
 
-    start = time.time()
+    start = time.monotonic()
     try:
         reader, writer = await asyncio.wait_for(
             asyncio.open_connection(ip, port), timeout=CONFIG.intervals.tcp_timeout
         )
-        latency = round((time.time() - start) * 1000, 2)
+        latency = round((time.monotonic() - start) * 1000, 2)
         writer.close()
         await writer.wait_closed()
         return True, latency
@@ -119,4 +124,22 @@ async def test_ip_layer() -> dict:
     int_tcp_results = await asyncio.gather(*int_tcp_tasks)
     state["internal"] = has_icmp_int or any([res[0] for res in int_tcp_results])
 
+    state["samples"] = {
+        f"{ip}:{port}": {"ok": ok, "latency": ms}
+        for (ip, port), (ok, ms) in zip(
+            [(ip, port) for port in (443, 80) for ip in CONFIG.targets.external_ips]
+            + [(ip, 53) for ip in CONFIG.targets.internal_ips],
+            tcp_ext_results + int_tcp_results,
+        )
+    }
+    state["samples"].update(
+        {
+            f"icmp:{ip}": {"ok": ok}
+            for ip, ok in zip(
+                CONFIG.targets.external_ips + CONFIG.targets.internal_ips,
+                icmp_ext + icmp_int,
+            )
+        }
+    )
+    state["samples"][CONFIG.targets.ipv6_target] = {"ok": state["ipv6"] == "ok"}
     return state

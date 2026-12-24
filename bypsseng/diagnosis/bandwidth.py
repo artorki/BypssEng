@@ -1,48 +1,59 @@
 import asyncio
-import time
-import statistics
-import aiohttp
 import logging
-from core.logger import log
-from core.network import get_resolver
-from config.models import CONFIG
+import statistics
+import time
+
+import aiohttp
+
+from bypsseng.config.models import CONFIG
+from bypsseng.core.logger import log
 from bypsseng.domain.models import DiagnosisResult
-from bypsseng.domain.conditions import NetworkCondition
 
 logger = logging.getLogger("NetAnalyzer")
-speed_test_sem = asyncio.Semaphore(3)
 
 
 async def test_throttling():
     log("Phase 5: Checking Bandwidth...", "HEADER")
 
-    resolver = get_resolver(nameservers=["1.1.1.1", "8.8.8.8"])
+    speed_test_sem = asyncio.Semaphore(3)
+    resolver = aiohttp.ThreadedResolver()
     connector = aiohttp.TCPConnector(resolver=resolver, limit=5)
 
     async def download_test(url, session):
         async with speed_test_sem:
             try:
-                start = time.time()
+                start = time.perf_counter()
                 downloaded = 0
-                async with session.get(url) as response:
-                    response.raise_for_status()
+                budget = CONFIG.thresholds.speed_test_bytes
+                async with session.get(
+                    url,
+                    allow_redirects=False,
+                    headers={
+                        "Range": f"bytes=0-{budget - 1}",
+                        "Accept-Encoding": "identity",
+                    },
+                ) as response:
+                    if response.status not in (
+                        200,
+                        206,
+                    ) or response.content_type.startswith("text/"):
+                        return 0, "http_" + str(response.status)
                     async for chunk in response.content.iter_chunked(8192):
-                        downloaded += len(chunk)
+                        downloaded += min(len(chunk), budget - downloaded)
                         if (
                             downloaded >= CONFIG.thresholds.speed_test_bytes
-                            or (time.time() - start)
+                            or (time.perf_counter() - start)
                             >= CONFIG.thresholds.speed_test_max_duration
                         ):
                             break
                 return (
-                    (downloaded * 8 / 1000) / (time.time() - start)
-                    if downloaded > 0
+                    (downloaded * 8 / 1000) / max(0.000001, time.perf_counter() - start)
+                    if downloaded >= 65536
                     else 0
-                )
+                ), "ok" if downloaded >= 65536 else "short_response"
             except Exception as e:
-
                 logger.debug(f"Download test error on {url}: {e}")
-                return 0
+                return 0, type(e).__name__
 
     try:
         async with aiohttp.ClientSession(
@@ -64,66 +75,56 @@ async def test_throttling():
                 ]
             )
 
-            nat_speed = (
-                statistics.median([s for s in nat_speeds if s > 0])
-                if any(nat_speeds)
-                else 0
-            )
-            int_speed = (
-                statistics.median([s for s in int_speeds if s > 0])
-                if any(int_speeds)
-                else 0
-            )
-
-            evidence = [
-                f"nat_speed={nat_speed:.2f}kbps",
-                f"int_speed={int_speed:.2f}kbps",
-            ]
-
-            if int_speed == 0 and nat_speed > 0:
-                return DiagnosisResult(
-                    condition=NetworkCondition.INTL_CUT.value,
-                    confidence=0.9,
-                    evidence=evidence + ["int_speed_0", "nat_speed_ok"],
-                    severity="high",
-                )
-            if int_speed == 0 and nat_speed == 0:
-
-                return DiagnosisResult(
-                    condition=NetworkCondition.SPEED_FAILED.value,
-                    confidence=0.9,
-                    evidence=evidence + ["int_speed_0", "nat_speed_0"],
-                    severity="critical",
-                )
-            if (
-                int_speed < CONFIG.thresholds.speed_kbps_severe
-                and nat_speed > int_speed * 3
+            result = summarize([r for r, _ in nat_speeds], [r for r, _ in int_speeds])
+            for record, (_, status) in zip(
+                result.samples.values(), nat_speeds + int_speeds
             ):
-                return DiagnosisResult(
-                    condition=NetworkCondition.THROTTLED_INTL.value,
-                    confidence=0.85,
-                    evidence=evidence + ["int_speed_severe", "nat_speed_high"],
-                    severity="high",
-                )
-            elif int_speed < CONFIG.thresholds.speed_kbps_slow:
-                return DiagnosisResult(
-                    condition=NetworkCondition.SPEED_SLOW.value,
-                    confidence=0.75,
-                    evidence=evidence + ["int_speed_slow"],
-                    severity="medium",
-                )
+                record["status"] = status
+            return result
+    except Exception as exc:
+        return DiagnosisResult("speed_failed", 0, [type(exc).__name__], "unknown")
 
-            return DiagnosisResult(
-                condition=NetworkCondition.SPEED_OK.value,
-                confidence=1.0,
-                evidence=evidence,
-                severity="none",
-            )
-    except Exception as e:
-        logger.error(f"Bandwidth test critical error: {e}")
-        return DiagnosisResult(
-            condition=NetworkCondition.SPEED_FAILED.value,
-            confidence=0.9,
-            evidence=[f"error={str(e)}"],
-            severity="critical",
+
+def summarize(national, international):
+    samples = {}
+    for group, urls, rates in (
+        ("domestic", CONFIG.targets.national_speed_urls, national),
+        ("international", CONFIG.targets.international_speed_urls, international),
+    ):
+        for i, rate in enumerate(rates):
+            url = urls[i // CONFIG.thresholds.speed_test_samples]
+            samples[f"{group}:{i}"] = {
+                "target": url,
+                "ok": rate > 0,
+                "kbps": round(rate, 2),
+            }
+    local = statistics.median(national) if national else 0
+    remote = statistics.median(international) if international else 0
+    failures = international.count(0)
+    evidence = [
+        f"domestic={local:.1f}",
+        f"international={remote:.1f}",
+        f"failed={failures}/{len(international)}",
+    ]
+    if not any(international):
+        outcome = (
+            ("intl_unreachable", 0.7, "critical")
+            if local
+            else ("speed_failed", 0, "unknown")
         )
+    elif not remote:
+        outcome = ("speed_unstable", 0.7, "high")
+    elif remote < CONFIG.thresholds.speed_kbps_slow:
+        severity = "high" if remote < CONFIG.thresholds.speed_kbps_severe else "medium"
+        outcome = ("intl_slow" if local > 3 * remote else "speed_slow", 0.75, severity)
+    elif failures:
+        outcome = (
+            "speed_unstable",
+            0.65,
+            "medium" if failures * 3 >= len(international) else "low",
+        )
+    else:
+        outcome = ("speed_ok", 0.9, "none")
+    return DiagnosisResult(
+        outcome[0], outcome[1], evidence, outcome[2], samples, evidence[0]
+    )

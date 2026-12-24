@@ -1,16 +1,17 @@
-import aiosqlite
 import json
-import os
-import time
-import math
 import logging
-from typing import List, Dict, Any, Optional
+import time
+from typing import Any, Dict, List, Optional
+
+import aiosqlite
+
+from bypsseng.core.logger import redact
+from bypsseng.telemetry import timeline
 
 logger = logging.getLogger("NetAnalyzer")
 
 
 class TelemetryDB:
-
     def __init__(self, db_path: str = "telemetry.db"):
         self.db_path = db_path
         self.conn: Optional[aiosqlite.Connection] = None
@@ -40,13 +41,20 @@ class TelemetryDB:
         )""")
 
         await self.conn.execute("""CREATE TABLE IF NOT EXISTS strategy_history (
-            id INTEGER PRIMARY KEY AUTOINCREMENT, 
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
             ts REAL NOT NULL,           -- Section 25: Used for Time Decay
-            strategy TEXT, 
-            condition TEXT, 
+            strategy TEXT,
+            condition TEXT,
             success INTEGER
         )""")
 
+        await self.conn.execute("""CREATE TABLE IF NOT EXISTS endpoint_quality (
+            endpoint TEXT, context TEXT, ts REAL, kbps REAL, p95 REAL, coverage REAL, uptime REAL,
+            PRIMARY KEY(endpoint,context))""")
+        await self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS outcome_context ON strategy_history(condition,strategy,ts)"
+        )
+        await timeline.initialize(self.conn)
         await self.conn.commit()
         logger.info("Telemetry Database initialized.")
 
@@ -70,14 +78,14 @@ class TelemetryDB:
         if self.conn:
             await self.conn.execute(
                 "INSERT INTO logs (ts, level, message) VALUES (?, ?, ?)",
-                (time.time(), level, message),
+                (time.time(), level, redact(message)),
             )
             await self.conn.commit()
 
     async def insert_decision_telemetry(
         self,
         diagnosis: str,
-        confidence: float,
+        confidence: Optional[float],
         selected_strategy: str,
         score: float,
         result: str,
@@ -90,14 +98,16 @@ class TelemetryDB:
                 (
                     time.time(),
                     json.dumps(diagnosis),
-                    float(confidence),
+                    None if confidence is None else float(confidence),
                     selected_strategy,
                     float(score),
                     result,
                     (
                         explanation.get("reasons", ["Unknown"])[0]
-                        if explanation
-                        else "Unknown"
+                        if result != "success"
+                        and explanation
+                        and explanation.get("reasons")
+                        else None
                     ),
                     json.dumps(explanation) if explanation else "{}",
                 ),
@@ -114,6 +124,48 @@ class TelemetryDB:
                 (time.time(), strategy, condition, 1 if success else 0),
             )
             await self.conn.commit()
+
+    async def record_quality(self, endpoint, context, quality):
+        if (
+            self.conn
+            and quality.get("throughput")
+            and quality.get("latency") is not None
+        ):
+            await self.conn.execute(
+                "INSERT OR REPLACE INTO endpoint_quality VALUES (?,?,?,?,?,?,?)",
+                (
+                    endpoint,
+                    context,
+                    time.time(),
+                    quality["throughput"],
+                    quality["latency"],
+                    quality["coverage"],
+                    quality.get("uptime_seconds", 0),
+                ),
+            )
+            await self.conn.commit()
+
+    async def recent_quality(self, context):
+        async with self.conn.execute(
+            "SELECT endpoint,kbps,p95,coverage,uptime FROM endpoint_quality WHERE context=? AND ts>=?",
+            (context, time.time() - 7 * 86400),
+        ) as cursor:
+            return {
+                key: dict(
+                    throughput=kbps, latency=p95, coverage=coverage, uptime=uptime
+                )
+                for key, kbps, p95, coverage, uptime in await cursor.fetchall()
+            }
+
+    async def outcome_counts(self, context):
+        if not self.conn:
+            return {}
+        async with self.conn.execute(
+            "SELECT strategy, SUM(success), COUNT(*) FROM strategy_history "
+            "WHERE condition=? AND ts>=? GROUP BY strategy",
+            (context, time.time() - 30 * 86400),
+        ) as cursor:
+            return {key: (wins, total) for key, wins, total in await cursor.fetchall()}
 
     async def get_strategy_success_rate(
         self, strategy_name: str, condition: str
@@ -169,7 +221,10 @@ class TelemetryDB:
                 "SELECT ts, level, message FROM logs ORDER BY id DESC LIMIT ?", (limit,)
             ) as cursor:
                 rows = await cursor.fetchall()
-                return [{"ts": row[0], "level": row[1], "msg": row[2]} for row in rows]
+                return [
+                    {"ts": row[0], "level": row[1], "msg": redact(row[2])}
+                    for row in rows
+                ]
         return []
 
     async def get_history(self, limit: int = 50) -> List[Dict[str, Any]]:
@@ -209,11 +264,12 @@ class TelemetryDB:
 
         if self.conn:
             cutoff_time = time.time() - (7 * 24 * 60 * 60)
+            for table in ("strategy_history", "decision_telemetry", "endpoint_quality"):
+                await self.conn.execute(
+                    f"DELETE FROM {table} WHERE ts < ?", (time.time() - 30 * 86400,)
+                )
             await self.conn.execute("DELETE FROM logs WHERE ts < ?", (cutoff_time,))
             await self.conn.execute(
                 "DELETE FROM network_events WHERE ts < ?", (cutoff_time,)
             )
             await self.conn.commit()
-
-
-db = TelemetryDB()

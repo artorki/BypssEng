@@ -1,5 +1,5 @@
-import math
 import logging
+
 from bypsseng.domain.models import StrategyScore
 
 logger = logging.getLogger("NetAnalyzer")
@@ -89,72 +89,86 @@ def calculate_health_score(metrics, weights=None):
     )
 
 
-async def score_strategy(strategy_name, states, telemetry_db=None, adaptive_stats=None):
-    strategy_data = STRATEGY_CAPABILITIES.get(strategy_name, {})
-    caps = strategy_data.get(
-        "capabilities", {"udp": True, "tcp": True, "dpi_resistance": 0.0}
+def context_key(states):
+    return (
+        "|".join(
+            str(states.get(k) or "unknown") for k in ("dns", "dpi", "speed", "udp")
+        )
+        + "|"
+        + str(states.get("layers", {}).get("direct", {}).get("condition", "unknown"))
     )
 
-    score = 0.0
-    reasons = []
 
-    udp_state = states.get("udp", "udp_unknown")
-    dpi_state = states.get("dpi", "dpi_none")
-    speed_state = states.get("speed", "speed_ok")
+def endpoint_key(creds):
+    import hashlib
+    import json
 
-    if udp_state == "udp_dropped" and not caps["tcp"]:
-        return StrategyScore(
-            strategy=strategy_name, score=0.0, reasons=["UDP blocked, TCP unsupported"]
+    identity = {k: v for k, v in creds.items() if k not in ("raw_link", "_source")}
+    return (
+        creds["protocol"]
+        + "-"
+        + hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:24]
+    )
+
+
+async def score_strategy(
+    strategy_name,
+    states,
+    telemetry_db=None,
+    adaptive_stats=None,
+    *,
+    counts=None,
+    identity=None,
+    quality=None,
+):
+    caps = STRATEGY_CAPABILITIES.get(strategy_name, {}).get("capabilities", {})
+    if states.get("udp") == "udp_dropped" and not caps.get("tcp", True):
+        return StrategyScore(strategy_name, 0, ["UDP blocked, TCP unsupported"])
+    key = identity or strategy_name
+    context = context_key(states)
+    if counts is not None:
+        wins, total = counts.get(key, (0, 0))
+        posterior = (wins + 1) / (total + 2)
+        confidence = total / (total + 4)
+        reasons = (
+            [f"{wins}/{total} verified trials"] if total else ["No historical data"]
         )
-
-    if dpi_state in ["dpi_aggressive", "dpi_rst"]:
-        score += caps["dpi_resistance"] * 0.5
-        if caps["dpi_resistance"] > 0.5:
-            reasons.append("High DPI resistance")
-        else:
-            reasons.append("Low DPI resistance")
-
-    if speed_state in ["throttled_intl", "speed_slow"] and caps["udp"]:
-        score += 0.3
-        reasons.append("UDP protocol good for throttled networks")
-
-    raw_success_rate = 0.0
-    if telemetry_db:
-        raw_success_rate = await telemetry_db.get_strategy_success_rate(
-            strategy_name, dpi_state
-        )
-
-    posterior = raw_success_rate
-    confidence = 0.5
-    if adaptive_stats:
-        posterior = await adaptive_stats.get_strategy_posterior(
-            strategy_name, dpi_state
-        )
-        confidence = await adaptive_stats.get_confidence(strategy_name, dpi_state)
+    elif adaptive_stats:
+        posterior = await adaptive_stats.get_strategy_posterior(key, context)
+        confidence = await adaptive_stats.get_confidence(key, context)
+        reasons = [
+            "No historical data" if confidence <= 0.1 else "Historical observations"
+        ]
     else:
-
-        posterior = (raw_success_rate * 0.8) + (0.5 * 0.2)
-
-    metrics = {
-        "availability": posterior,
-        "latency": states.get("latency", 500),
-        "stability": posterior,
-        "throughput": states.get("throughput", 0),
-        "failure_rate": 1 - posterior,
-    }
-    health = calculate_health_score(metrics)
-
-    score += health * (0.4 * confidence)
-
+        posterior, confidence, reasons = 0.5, 0, ["No historical data"]
     if posterior > 0.6:
+        reasons.append(f"High historical success ({posterior:.0%})")
+    score = 0.45 * (1 - confidence) + posterior * confidence
+    if states.get("dpi") in ("dpi_aggressive", "dpi_rst", "selective_denial"):
+        prior = caps.get("dpi_resistance", 0)
+        score += 0.1 * (prior - 0.5)
         reasons.append(
-            f"High historical success ({posterior*100:.0f}%) [Conf: {confidence*100:.0f}%]"
+            ("High" if prior > 0.5 else "Low") + " DPI resistance (unverified prior)"
         )
-    elif posterior > 0.4:
+    if states.get("speed") in (
+        "intl_slow",
+        "speed_slow",
+        "throttled_intl",
+        "speed_unstable",
+    ):
+        score += 0.08 * (
+            STRATEGY_CAPABILITIES.get(strategy_name, {}).get("performance", 0.5) - 0.5
+        )
+    if caps.get("udp") and states.get("udp") == "udp_unknown":
+        score -= 0.03
+    if quality:
+        # Use endpoint measurements only. Direct throughput belongs to the baseline.
+        score += 0.08 * (min(quality["throughput"] / 5000, 1) - 0.5)
+        score += 0.06 * (0.5 - min(quality["latency"] / 1500, 1))
+        score += 0.04 * (quality["coverage"] - 1) + 0.04 * min(
+            quality["uptime"] / 3600, 1
+        )
         reasons.append(
-            f"Moderate historical success ({posterior*100:.0f}%) [Conf: {confidence*100:.0f}%]"
+            f"Last verified {quality['throughput']:.0f} kbps, p95 {quality['latency']:.0f} ms"
         )
-    else:
-        reasons.append("Low historical data/success (Exploration phase)")
-
-    return StrategyScore(strategy=strategy_name, score=score, reasons=reasons)
+    return StrategyScore(strategy_name, max(0.01, min(0.99, score)), reasons)
